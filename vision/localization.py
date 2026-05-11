@@ -68,3 +68,57 @@ def detect_terminal(
     largest = max(valid, key=cv2.contourArea)
     bbox = cv2.boundingRect(largest)
     return largest, bbox
+
+
+def match_template_rotated(
+    img_gray: np.ndarray,
+    template_gray: np.ndarray,
+    angle_range: int = 20,
+    angle_step: int = 2,
+) -> Tuple[Optional[Tuple[int, int]], float, float]:
+    """
+    Slide a rotation-tested copy of template_gray over img_gray to find the
+    best (translation + rotation) match using normalised cross-correlation.
+
+    Parameters
+    ----------
+    img_gray      : grayscale scene image
+    template_gray : grayscale template (cropped from Learn image)
+    angle_range   : search ± this many degrees
+    angle_step    : increment between tested angles (degrees)
+
+    Returns
+    -------
+    (top_left, angle_deg, confidence)
+        top_left   – (x, y) of best-match top-left in img, or None on failure
+        angle_deg  – rotation angle (degrees CCW) applied to template
+        confidence – normalised match score [0..1]
+    """
+    if img_gray is None or template_gray is None:
+        return None, 0.0, 0.0
+
+    th, tw = template_gray.shape[:2]
+    ih, iw = img_gray.shape[:2]
+
+    if tw >= iw or th >= ih:
+        return None, 0.0, 0.0
+
+    best_val: float = -np.inf
+    best_loc: Optional[Tuple[int, int]] = None
+    best_angle: float = 0.0
+    center = (tw // 2, th // 2)
+
+    for angle in range(-angle_range, angle_range + 1, angle_step):
+        M = cv2.getRotationMatrix2D(center, float(angle), 1.0)
+        rotated = cv2.warpAffine(
+            template_gray, M, (tw, th),
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        result = cv2.matchTemplate(img_gray, rotated, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val > best_val:
+            best_val = max_val
+            best_loc = max_loc
+            best_angle = float(angle)
+
+    return best_loc, best_angle, float(best_val)

@@ -165,33 +165,6 @@ class LearnTab(QWidget):
 
         layout.addWidget(det_group)
 
-        # ── Segmentation group ──
-        seg_group = QGroupBox("Segmentation")
-        seg_layout = QVBoxLayout(seg_group)
-        seg_layout.setSpacing(8)
-        seg_layout.setContentsMargins(10, 10, 10, 10)
-
-        self.sl_metal_max_sat = LabeledSlider(
-            "Metal max saturation", 10, 150, 60
-        )
-        self.sl_metal_min_val = LabeledSlider(
-            "Metal min brightness", 10, 220, 60
-        )
-        self.sl_ins_min_sat = LabeledSlider(
-            "Insulation min saturation", 10, 150, 55
-        )
-        self.sl_ins_min_val = LabeledSlider(
-            "Insulation min brightness", 5, 150, 30
-        )
-
-        for sl in (
-            self.sl_metal_max_sat, self.sl_metal_min_val,
-            self.sl_ins_min_sat, self.sl_ins_min_val,
-        ):
-            seg_layout.addWidget(sl)
-
-        layout.addWidget(seg_group)
-
         # ── Blur group ──
         blur_group = QGroupBox("Pre-processing")
         blur_layout = QVBoxLayout(blur_group)
@@ -212,6 +185,32 @@ class LearnTab(QWidget):
         self.status_label.setMinimumHeight(40)
         layout.addWidget(self.status_label)
 
+        # ── Transform info ──
+        self.transform_label = QLabel("")
+        self.transform_label.setStyleSheet(
+            "color: #888888; font-size: 10px; padding: 2px;"
+        )
+        self.transform_label.setWordWrap(True)
+        self.transform_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        layout.addWidget(self.transform_label)
+
+        # ── Template Preview ──
+        tmpl_group = QGroupBox("Template Preview")
+        tl = QVBoxLayout(tmpl_group)
+        tl.setContentsMargins(8, 8, 8, 8)
+        tl.setSpacing(4)
+
+        self._tmpl_preview = QLabel("No template — run Learn first")
+        self._tmpl_preview.setFixedSize(192, 108)
+        self._tmpl_preview.setAlignment(Qt.AlignCenter)
+        self._tmpl_preview.setWordWrap(True)
+        self._tmpl_preview.setStyleSheet(
+            "background-color: #111111; border: 1px dashed #444444;"
+            "border-radius: 0px; color: #555555; font-size: 10px;"
+        )
+        tl.addWidget(self._tmpl_preview, alignment=Qt.AlignCenter)
+        layout.addWidget(tmpl_group)
+
         layout.addStretch()
 
         # Connect buttons
@@ -221,8 +220,6 @@ class LearnTab(QWidget):
         # Live-preview on slider change
         for sl in (
             self.sl_block, self.sl_c, self.sl_min_area, self.sl_morph,
-            self.sl_metal_max_sat, self.sl_metal_min_val,
-            self.sl_ins_min_sat, self.sl_ins_min_val,
             self.sl_blur,
         ):
             sl.value_changed.connect(self._on_param_changed)
@@ -235,10 +232,6 @@ class LearnTab(QWidget):
             "threshold_c":          self.sl_c.value(),
             "min_area_pct":         self.sl_min_area.value() * 0.1,
             "morph_kernel":         self.sl_morph.value(),
-            "metal_max_sat":        self.sl_metal_max_sat.value(),
-            "metal_min_val":        self.sl_metal_min_val.value(),
-            "ins_min_sat":          self.sl_ins_min_sat.value(),
-            "ins_min_val":          self.sl_ins_min_val.value(),
             "blur_kernel":          self.sl_blur.value(),
         }
 
@@ -252,7 +245,7 @@ class LearnTab(QWidget):
         if img is None:
             if not silent:
                 self.status_label.setText(
-                    "No image loaded. Drop a 640×360 image onto the camera view first."
+                    "No image loaded. Drop a 640×480 image onto the camera view first."
                 )
             return
         if not silent:
@@ -262,13 +255,56 @@ class LearnTab(QWidget):
             self.camera_panel.set_overlay(result)
             if not silent:
                 self.status_label.setText("Learn complete.")
+            # Update transform label
+            ref = self.pipeline.ref_centre
+            dx, dy, angle = self.pipeline.last_transform
+            if ref is not None:
+                ref_txt = f"Ref centre: ({ref[0]:.0f}, {ref[1]:.0f}) px"
+                delta_txt = f"Δ Translation: ({dx:+.1f}, {dy:+.1f}) px  |  Δ Rotation: {angle:+.1f}°"
+                self.transform_label.setText(f"{ref_txt}\n{delta_txt}")
+            # Update template preview
+            self._update_template_preview(self.pipeline._template_gray)
         else:
             if not silent:
                 self.status_label.setText("Learn failed — could not detect terminal outline.")
+            self.transform_label.setText("")
+
+    def _update_template_preview(self, gray):
+        """Render the captured grayscale template crop in the preview label."""
+        PREV_W, PREV_H = 192, 108
+        if gray is None or gray.size == 0:
+            self._tmpl_preview.setPixmap(QPixmap())
+            self._tmpl_preview.setText("No template — run Learn first")
+            self._tmpl_preview.setStyleSheet(
+                "background-color: #111111; border: 1px dashed #444444;"
+                "border-radius: 0px; color: #555555; font-size: 10px;"
+            )
+            return
+        h, w = gray.shape[:2]
+        scale = min(PREV_W / w, PREV_H / h)
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        resized = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_GRAY2RGB)
+        qimg = QImage(rgb.data, nw, nh, nw * 3, QImage.Format_RGB888)
+        canvas = QPixmap(PREV_W, PREV_H)
+        canvas.fill(Qt.black)
+        from PyQt5.QtGui import QPainter
+        painter = QPainter(canvas)
+        painter.drawPixmap((PREV_W - nw) // 2, (PREV_H - nh) // 2,
+                           QPixmap.fromImage(qimg.copy()))
+        painter.end()
+        self._tmpl_preview.setPixmap(canvas)
+        self._tmpl_preview.setText("")
+        self._tmpl_preview.setStyleSheet(
+            "background-color: #111111; border: 1px solid #555555; border-radius: 0px;"
+        )
 
     def on_reset(self):
+        self.pipeline.reset_reference()
         self.camera_panel.reset_overlay()
-        self.status_label.setText("Overlay cleared.")
+        self.status_label.setText("Overlay cleared. Template reset.")
+        self.transform_label.setText("")
+        self._update_template_preview(None)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -315,47 +351,85 @@ class RoiTab(QWidget):
         self._roi_status.setWordWrap(True)
         roi_inner.addWidget(self._roi_status)
 
+        self._transform_label = QLabel("")
+        self._transform_label.setStyleSheet(
+            "color: #777777; font-size: 10px; padding: 2px;"
+        )
+        self._transform_label.setWordWrap(True)
+        roi_inner.addWidget(self._transform_label)
+
         layout.addWidget(roi_group)
 
-        # ── Contamination sliders ──
-        contam_group = QGroupBox("Contamination Detection")
-        cl = QVBoxLayout(contam_group)
-        cl.setContentsMargins(10, 10, 10, 10)
-        cl.setSpacing(7)
+        if roi_index == 0:
+            # ── Contamination sliders ──
+            contam_group = QGroupBox("Contamination Detection")
+            cl = QVBoxLayout(contam_group)
+            cl.setContentsMargins(10, 10, 10, 10)
+            cl.setSpacing(7)
 
-        self.sl_dark_thresh = LabeledSlider("Dark pixel threshold", 10, 120, 45)
-        self.sl_texture_pct = LabeledSlider("Texture sensitivity",   70,  99, 87, unit="%")
-        self.sl_contam_min  = LabeledSlider("Min area (px)",          10, 500, 60)
+            self.sl_dark_thresh = LabeledSlider("Dark pixel threshold", 10, 120, 45)
+            self.sl_texture_pct = LabeledSlider("Texture sensitivity",   70,  99, 87, unit="%")
+            self.sl_contam_min  = LabeledSlider("Min area (px)",          10, 500, 60)
 
-        for sl in (self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min):
-            cl.addWidget(sl)
-        layout.addWidget(contam_group)
+            for sl in (self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min):
+                cl.addWidget(sl)
+            layout.addWidget(contam_group)
 
-        # ── Corrosion sliders ──
-        corr_group = QGroupBox("Corrosion Detection")
-        corl = QVBoxLayout(corr_group)
-        corl.setContentsMargins(10, 10, 10, 10)
-        corl.setSpacing(7)
+            # ── Corrosion sliders ──
+            corr_group = QGroupBox("Corrosion Detection")
+            corl = QVBoxLayout(corr_group)
+            corl.setContentsMargins(10, 10, 10, 10)
+            corl.setSpacing(7)
 
-        self.sl_corr_min    = LabeledSlider("Min area (px)",         10, 500, 120)
-        self.sl_hue_expand  = LabeledSlider("Hue range expansion",    0,  30,   0)
+            self.sl_corr_min    = LabeledSlider("Min area (px)",         10, 500, 120)
+            self.sl_hue_expand  = LabeledSlider("Hue range expansion",    0,  30,   0)
 
-        for sl in (self.sl_corr_min, self.sl_hue_expand):
-            corl.addWidget(sl)
-        layout.addWidget(corr_group)
+            for sl in (self.sl_corr_min, self.sl_hue_expand):
+                corl.addWidget(sl)
+            layout.addWidget(corr_group)
 
-        # ── Scratch sliders ──
-        scratch_group = QGroupBox("Scratch Detection")
-        scl = QVBoxLayout(scratch_group)
-        scl.setContentsMargins(10, 10, 10, 10)
-        scl.setSpacing(7)
+            # ── Scratch sliders ──
+            scratch_group = QGroupBox("Scratch Detection")
+            scl = QVBoxLayout(scratch_group)
+            scl.setContentsMargins(10, 10, 10, 10)
+            scl.setSpacing(7)
 
-        self.sl_scratch_aspect = LabeledSlider("Min aspect ratio ×10", 20, 80, 35)
-        self.sl_scratch_min    = LabeledSlider("Min area (px)",          5, 200, 30)
+            self.sl_scratch_aspect = LabeledSlider("Min aspect ratio ×10", 20, 80, 35)
+            self.sl_scratch_min    = LabeledSlider("Min area (px)",          5, 200, 30)
 
-        for sl in (self.sl_scratch_aspect, self.sl_scratch_min):
-            scl.addWidget(sl)
-        layout.addWidget(scratch_group)
+            for sl in (self.sl_scratch_aspect, self.sl_scratch_min):
+                scl.addWidget(sl)
+            layout.addWidget(scratch_group)
+
+            active_sliders = (
+                self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min,
+                self.sl_corr_min,    self.sl_hue_expand,
+                self.sl_scratch_aspect, self.sl_scratch_min,
+            )
+
+        else:
+            # ── Wire Presence sliders (ROI 2 only) ──
+            wire_group = QGroupBox("Wire Presence Detection")
+            wl = QVBoxLayout(wire_group)
+            wl.setContentsMargins(10, 10, 10, 10)
+            wl.setSpacing(7)
+
+            hint = QLabel(
+                "Measures how much wire fills this region.\n"
+                "Pixels darker than the threshold are counted as wire."
+            )
+            hint.setStyleSheet("color: #777777; font-size: 10px;")
+            hint.setWordWrap(True)
+            wl.addWidget(hint)
+
+            self.sl_wire_thresh    = LabeledSlider("Wire threshold",  10, 220, 80)
+            self.sl_min_coverage   = LabeledSlider("Min coverage",     1, 100, 10, unit="%")
+
+            for sl in (self.sl_wire_thresh, self.sl_min_coverage):
+                wl.addWidget(sl)
+            layout.addWidget(wire_group)
+
+            active_sliders = (self.sl_wire_thresh, self.sl_min_coverage)
 
         layout.addStretch()
 
@@ -363,12 +437,7 @@ class RoiTab(QWidget):
         self.draw_btn.clicked.connect(self._start_roi)
         self.camera_panel.roi_drawn.connect(self._on_roi_drawn)
 
-        all_sliders = (
-            self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min,
-            self.sl_corr_min,    self.sl_hue_expand,
-            self.sl_scratch_aspect, self.sl_scratch_min,
-        )
-        for sl in all_sliders:
+        for sl in active_sliders:
             sl.value_changed.connect(self._on_param_changed)
 
         # Push initial defaults
@@ -377,15 +446,21 @@ class RoiTab(QWidget):
     # ------------------------------------------------------------------
 
     def get_defect_params(self) -> dict:
-        return {
-            "dark_thresh":      self.sl_dark_thresh.value(),
-            "texture_pct":      self.sl_texture_pct.value(),
-            "contam_min_px":    self.sl_contam_min.value(),
-            "corr_min_px":      self.sl_corr_min.value(),
-            "hue_expand":       self.sl_hue_expand.value(),
-            "min_aspect":       self.sl_scratch_aspect.value() / 10.0,
-            "scratch_min_area": self.sl_scratch_min.value(),
-        }
+        if self.roi_index == 0:
+            return {
+                "dark_thresh":      self.sl_dark_thresh.value(),
+                "texture_pct":      self.sl_texture_pct.value(),
+                "contam_min_px":    self.sl_contam_min.value(),
+                "corr_min_px":      self.sl_corr_min.value(),
+                "hue_expand":       self.sl_hue_expand.value(),
+                "min_aspect":       self.sl_scratch_aspect.value() / 10.0,
+                "scratch_min_area": self.sl_scratch_min.value(),
+            }
+        else:
+            return {
+                "wire_thresh":      self.sl_wire_thresh.value(),
+                "min_coverage_pct": self.sl_min_coverage.value(),
+            }
 
     def _start_roi(self):
         self.camera_panel.start_roi_drawing(self.roi_index)
@@ -400,7 +475,7 @@ class RoiTab(QWidget):
         if camera_id != self.camera_id or roi_index != self.roi_index:
             return
 
-        # Clip to terminal bbox and lock relative position for re-projection
+        # Clip ROI to terminal bounding box so it stays on the terminal
         bbox = self.pipeline.terminal_bbox
         if bbox is not None:
             bx, by, bw, bh = bbox
@@ -411,24 +486,35 @@ class RoiTab(QWidget):
                 rect = clipped
                 self.camera_panel.rois[self.roi_index] = rect
                 self.camera_panel.update()
-            # Store fractional offset so Inspect re-projects when terminal shifts
+            # Store pixel offsets from terminal centre — used for rotation-aware
+            # re-projection during Inspect (matched with template matching).
+            term_cx = bx + bw / 2.0
+            term_cy = by + bh / 2.0
+            roi_cx  = rect.x() + rect.width()  / 2.0
+            roi_cy  = rect.y() + rect.height() / 2.0
             self.pipeline.set_roi_relative(
                 self.roi_index,
-                (
-                    (rect.x() - bx) / bw,
-                    (rect.y() - by) / bh,
-                    rect.width()  / bw,
-                    rect.height() / bh,
-                ),
+                (roi_cx - term_cx, roi_cy - term_cy,
+                 float(rect.width()), float(rect.height())),
             )
         else:
-            # No terminal known yet — absolute coords only, no re-projection
+            # No template yet — no re-projection possible
             self.pipeline.set_roi_relative(self.roi_index, None)
 
         crop = self.camera_panel.get_roi_crop(self.roi_index)
         self._preview.update_from_image(crop)
 
-        bound_note = " (locked to terminal)" if bbox is not None else ""
+        # Show locked offset from template centre
+        rel = self.pipeline._roi_relative[self.roi_index]
+        if rel is not None:
+            rel_cx, rel_cy, w_px, h_px = rel
+            self._transform_label.setText(
+                f"Offset from template centre: ({rel_cx:+.1f}, {rel_cy:+.1f}) px"
+            )
+        else:
+            self._transform_label.setText("")
+
+        bound_note = " (locked to template)" if bbox is not None else ""
         self._roi_status.setText(
             f"{rect.width()} \u00d7 {rect.height()} px{bound_note}"
         )
@@ -440,6 +526,17 @@ class RoiTab(QWidget):
 
     def _on_param_changed(self, _: int):
         self.pipeline.set_roi_defect_params(self.roi_index, self.get_defect_params())
+
+    def refresh_transform(self):
+        """Called by InspectionTab after each Inspect to show the latest match transform."""
+        dx, dy, angle = self.pipeline.last_transform
+        rel = self.pipeline._roi_relative[self.roi_index]
+        if rel is not None:
+            rel_cx, rel_cy, w_px, h_px = rel
+            self._transform_label.setText(
+                f"Offset from template centre: ({rel_cx:+.1f}, {rel_cy:+.1f}) px\n"
+                f"Last match \u0394: ({dx:+.1f}, {dy:+.1f}) px  |  \u0394 Rotation: {angle:+.1f}\u00b0"
+            )
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -535,18 +632,15 @@ class CriteriaTab(QWidget):
             r1l.addWidget(chk)
         layout.addWidget(roi1_group)
 
-        # ── ROI 2 defects ──
-        roi2_group = QGroupBox("ROI 2 Defects")
+        # ── ROI 2 wire presence ──
+        roi2_group = QGroupBox("ROI 2 — Wire Presence")
         r2l = QVBoxLayout(roi2_group)
         r2l.setContentsMargins(10, 10, 10, 8)
         r2l.setSpacing(5)
-        r2l.addWidget(_section_label("Defect types inspected in ROI 2", "#777777"))
-        self.chk_roi2_contam  = QCheckBox("Contamination")
-        self.chk_roi2_corr    = QCheckBox("Corrosion")
-        self.chk_roi2_scratch = QCheckBox("Scratch")
-        for chk in (self.chk_roi2_contam, self.chk_roi2_corr, self.chk_roi2_scratch):
-            chk.setChecked(True)
-            r2l.addWidget(chk)
+        r2l.addWidget(_section_label("Measurement performed in ROI 2", "#777777"))
+        self.chk_roi2_wire = QCheckBox("Wire Coverage %")
+        self.chk_roi2_wire.setChecked(True)
+        r2l.addWidget(self.chk_roi2_wire)
         layout.addWidget(roi2_group)
 
         layout.addStretch()
@@ -563,9 +657,7 @@ class CriteriaTab(QWidget):
                     "scratch":       self.chk_roi1_scratch.isChecked(),
                 },
                 {
-                    "contamination": self.chk_roi2_contam.isChecked(),
-                    "corrosion":     self.chk_roi2_corr.isChecked(),
-                    "scratch":       self.chk_roi2_scratch.isChecked(),
+                    "wire_presence": self.chk_roi2_wire.isChecked(),
                 },
             ],
         }
@@ -573,12 +665,13 @@ class CriteriaTab(QWidget):
 
 class InspectionTab(QWidget):
     def __init__(self, camera_panel, camera_id: int, pipeline: VisionPipeline,
-                 criteria_tab: "CriteriaTab", parent=None):
+                 criteria_tab: "CriteriaTab", roi_tabs: list = None, parent=None):
         super().__init__(parent)
         self.camera_panel = camera_panel
         self.camera_id = camera_id
         self.pipeline = pipeline
         self.criteria_tab = criteria_tab
+        self._roi_tabs = roi_tabs or []  # RoiTab instances to refresh after inspect
 
         # Connect ROI signal once
         self.camera_panel.roi_drawn.connect(self._on_roi_drawn)
@@ -624,6 +717,35 @@ class InspectionTab(QWidget):
         self.status_label.setMinimumHeight(48)
         layout.addWidget(self.status_label)
 
+        # ── Transform results ──
+        transform_group = QGroupBox("Transform Results")
+        tg_layout = QVBoxLayout(transform_group)
+        tg_layout.setContentsMargins(10, 10, 10, 10)
+        tg_layout.setSpacing(4)
+
+        self._template_transform_label = QLabel("—")
+        self._template_transform_label.setStyleSheet(
+            "color: #aaaaaa; font-size: 10px;"
+        )
+        self._template_transform_label.setWordWrap(True)
+        _tmpl_hdr = QLabel("Template")
+        _tmpl_hdr.setStyleSheet("color: #666666; font-size: 10px; font-weight: bold;")
+        tg_layout.addWidget(_tmpl_hdr)
+        tg_layout.addWidget(self._template_transform_label)
+
+        self._roi_transform_labels = []
+        for i in range(2):
+            hdr = QLabel(f"ROI {i + 1}")
+            hdr.setStyleSheet("color: #666666; font-size: 10px; font-weight: bold;")
+            lbl = QLabel("—")
+            lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+            lbl.setWordWrap(True)
+            tg_layout.addWidget(hdr)
+            tg_layout.addWidget(lbl)
+            self._roi_transform_labels.append(lbl)
+
+        layout.addWidget(transform_group)
+
         layout.addStretch()
 
     # ------------------------------------------------------------------
@@ -661,20 +783,28 @@ class InspectionTab(QWidget):
         return self.criteria_tab.get_enabled_checks()
 
     def on_inspect(self):
+        try:
+            self._run_inspect()
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            self.status_label.setText(f"Inspection error: {exc}")
+
+    def _run_inspect(self):
         img = self.camera_panel.original_image
         if img is None:
             self.status_label.setText(
-                "No image loaded — drop a 640×360 image onto the camera view first."
+                "No image loaded — drop a 640×480 image onto the camera view first."
             )
             return
-        # Allow inspect if relative ROIs are locked (even after Reset cleared display)
+        # Allow inspect if any single ROI is defined (ROI 1, ROI 2, or both)
         has_rois = (
             any(r is not None for r in self.camera_panel.rois)
             or self.pipeline.has_roi_defined
         )
         if not has_rois:
             self.status_label.setText(
-                "No ROIs defined — draw regions in the ROI 1 and ROI 2 tabs first."
+                "No ROIs defined — draw a region in the ROI 1 or ROI 2 tab first."
             )
             return
         self.status_label.setText("Running Inspection pipeline…")
@@ -683,27 +813,57 @@ class InspectionTab(QWidget):
         )
         if result_img is not None:
             self.camera_panel.set_overlay(result_img)
-        # Re-apply projected ROI boxes
-        for i, xywh in enumerate(abs_rois):
-            if xywh is not None:
-                self.camera_panel.rois[i] = QRect(xywh[0], xywh[1], xywh[2], xywh[3])
+        # Re-apply projected ROI boxes (abs_rois: (cx, cy, w, h, angle) per slot)
+        for i, roi_def in enumerate(abs_rois):
+            if roi_def is not None:
+                cx, cy, w, h, ang = roi_def
+                self.camera_panel.rois[i] = QRect(int(cx - w / 2), int(cy - h / 2), int(w), int(h))
+                self.camera_panel.roi_angles[i] = ang
             else:
                 self.camera_panel.rois[i] = None
+                self.camera_panel.roi_angles[i] = 0.0
         self.camera_panel.update()
-        # Refresh ROI previews from the re-projected crops
-        for i, xywh in enumerate(abs_rois):
-            if xywh is not None and i < len(self._roi_previews):
+        # Refresh ROI previews from the re-projected (rotated) crops
+        for i, roi_def in enumerate(abs_rois):
+            if roi_def is not None and i < len(self._roi_previews):
                 crop = self.camera_panel.get_roi_crop(i)
                 self._roi_previews[i].update_from_image(crop)
         self.status_label.setText(report or "Inspection complete.")
+        # Update transform results panel
+        dx, dy, angle = self.pipeline.last_transform
+        ref = self.pipeline.ref_centre
+        if ref is not None:
+            self._template_transform_label.setText(
+                f"Ref centre: ({ref[0]:.0f}, {ref[1]:.0f}) px\n"
+                f"Δ Translation: ({dx:+.1f}, {dy:+.1f}) px\n"
+                f"Δ Rotation: {angle:+.1f}°"
+            )
+        else:
+            self._template_transform_label.setText("No template — run Learn first")
+        for i, lbl in enumerate(self._roi_transform_labels):
+            rel = self.pipeline._roi_relative[i]
+            if rel is not None and abs_rois[i] is not None:
+                rel_cx, rel_cy, w_px, h_px = rel
+                cur_cx, cur_cy, _w, _h, _ang = abs_rois[i]
+                lbl.setText(
+                    f"Fixed offset: ({rel_cx:+.1f}, {rel_cy:+.1f}) px\n"
+                    f"Current centre: ({cur_cx:.0f}, {cur_cy:.0f}) px\n"
+                    f"Δ Rotation: {angle:+.1f}°"
+                )
+            elif rel is not None:
+                lbl.setText("ROI defined but not projected (no terminal found)")
+            else:
+                lbl.setText("—")
+        # Refresh transform displays in ROI tabs
+        for tab in self._roi_tabs:
+            tab.refresh_transform()
 
     def on_reset(self):
         self.camera_panel.reset_overlay()
         self.status_label.setText("Overlay cleared.")
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Per-camera settings tab (outer tab)
+        self._template_transform_label.setText("—")
+        for lbl in self._roi_transform_labels:
+            lbl.setText("—")
 # ──────────────────────────────────────────────────────────────────────
 
 class CameraTab(QWidget):
@@ -734,7 +894,8 @@ class CameraTab(QWidget):
 
         # ── Inspection first ──
         sub_tabs.addTab(
-            _wrap(InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria)),
+            _wrap(InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
+                                roi_tabs=[roi1, roi2])),
             "Inspection",
         )
 
@@ -842,6 +1003,14 @@ class DualInspectionTab(QWidget):
         self._roi_previews[cam_idx][roi_index].update_from_image(crop)
 
     def on_inspect_all(self):
+        try:
+            self._run_inspect_all()
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            self.status_label.setText(f"Inspection error: {exc}")
+
+    def _run_inspect_all(self):
         reports = []
         for cam_idx, (cam_panel, pipeline, criteria_tab) in enumerate(self._cams):
             cam_num = cam_idx + 1
@@ -861,13 +1030,18 @@ class DualInspectionTab(QWidget):
             )
             if result_img is not None:
                 cam_panel.set_overlay(result_img)
-            for i, xywh in enumerate(abs_rois):
-                cam_panel.rois[i] = (
-                    QRect(xywh[0], xywh[1], xywh[2], xywh[3]) if xywh else None
-                )
+            # abs_rois: list of (cx, cy, w, h, angle) or None per slot
+            for i, roi_def in enumerate(abs_rois):
+                if roi_def is not None:
+                    cx, cy, w, h, ang = roi_def
+                    cam_panel.rois[i] = QRect(int(cx - w / 2), int(cy - h / 2), int(w), int(h))
+                    cam_panel.roi_angles[i] = ang
+                else:
+                    cam_panel.rois[i] = None
+                    cam_panel.roi_angles[i] = 0.0
             cam_panel.update()
-            for i, xywh in enumerate(abs_rois):
-                if xywh is not None:
+            for i, roi_def in enumerate(abs_rois):
+                if roi_def is not None and i < len(self._roi_previews[cam_idx]):
                     crop = cam_panel.get_roi_crop(i)
                     self._roi_previews[cam_idx][i].update_from_image(crop)
             reports.append(f"Camera {cam_num}: {report or 'OK'}")

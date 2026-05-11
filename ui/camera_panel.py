@@ -5,10 +5,10 @@ from PyQt5.QtCore import Qt, QRect, QPoint, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QPixmap, QImage, QBrush
 
 
-PROC_W    = 640    # internal processing resolution (pipeline always sees 640×360)
-PROC_H    = 360
-DISPLAY_W = 800    # display widget size (larger for 1080p layout)
-DISPLAY_H = 450
+PROC_W    = 640    # internal processing resolution (pipeline always sees 640×480)
+PROC_H    = 480
+DISPLAY_W = 640    # display widget size (matches PROC, 4:3, fits two panels in 1080p)
+DISPLAY_H = 480
 
 ROI_COLORS = [
     QColor("#00ff88"),   # ROI 1 — green
@@ -19,7 +19,7 @@ ROI_LABELS = ["ROI 1", "ROI 2"]
 
 class CameraPanel(QWidget):
     """
-    Displays a camera image (640x360).
+    Displays a camera image (640x480).
     Supports drag-and-drop image loading and interactive ROI drawing.
     """
 
@@ -40,6 +40,7 @@ class CameraPanel(QWidget):
 
         # ROI state
         self.rois = [None, None]        # confirmed QRect[2]
+        self.roi_angles = [0.0, 0.0]    # rotation angle per ROI (degrees)
         self._roi_mode: int = -1        # -1 = inactive, 0/1 = drawing ROI index
         self._roi_start: QPoint = None
         self._roi_live: QRect = None    # rectangle being drawn
@@ -73,9 +74,11 @@ class CameraPanel(QWidget):
         img = cv2.imread(path)
         if img is None:
             return
-        # Keep original at PROC size — pipeline always works at 640×360
+        # Keep original at PROC size — pipeline always works at 640×480
         img = cv2.resize(img, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
         self.original_image = img
+        self.rois = [None, None]
+        self.roi_angles = [0.0, 0.0]
         self._display_pixmap = self._to_pixmap(img)
         self.update()
         self.image_loaded.emit(self.camera_id)
@@ -90,6 +93,7 @@ class CameraPanel(QWidget):
     def reset_overlay(self):
         """Restore the original image and clear all ROI boxes and overlays."""
         self.rois = [None, None]
+        self.roi_angles = [0.0, 0.0]
         if self.original_image is not None:
             self._display_pixmap = self._to_pixmap(self.original_image)
         self.update()
@@ -99,15 +103,34 @@ class CameraPanel(QWidget):
         self.setCursor(Qt.CrossCursor)
 
     def get_roi_crop(self, roi_index: int) -> np.ndarray:
-        """Return a copy of the original image (PROC space) cropped to the given ROI."""
+        """Return a copy of the original image cropped to the given ROI, accounting for rotation."""
         if self.original_image is None or self.rois[roi_index] is None:
             return None
         r = self.rois[roi_index]
-        x  = max(0, r.x())
-        y  = max(0, r.y())
-        x2 = min(PROC_W, r.x() + r.width())
-        y2 = min(PROC_H, r.y() + r.height())
-        return self.original_image[y:y2, x:x2].copy()
+        angle = self.roi_angles[roi_index]
+        cx = r.x() + r.width() / 2.0
+        cy = r.y() + r.height() / 2.0
+        w = r.width()
+        h = r.height()
+        if abs(angle) < 0.5:
+            x  = max(0, r.x())
+            y  = max(0, r.y())
+            x2 = min(PROC_W, r.x() + w)
+            y2 = min(PROC_H, r.y() + h)
+            return self.original_image[y:y2, x:x2].copy()
+        # Rotated crop: rotate full image so the ROI becomes axis-aligned, then slice
+        M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+        rotated = cv2.warpAffine(
+            self.original_image, M, (PROC_W, PROC_H),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+        )
+        x1 = max(0, int(cx - w / 2))
+        y1 = max(0, int(cy - h / 2))
+        x2 = min(PROC_W, int(cx + w / 2))
+        y2 = min(PROC_H, int(cy + h / 2))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return rotated[y1:y2, x1:x2].copy()
 
     # ------------------------------------------------------------------
     # Mouse events for ROI drawing
@@ -166,28 +189,42 @@ class CameraPanel(QWidget):
             painter.drawText(
                 self.rect(),
                 Qt.AlignCenter,
-                f"Camera {self.camera_id}\n\nDrop Image Here\n(640 x 360 processed)",
+                    f"Camera {self.camera_id}\n\nDrop Image Here\n(640 x 480 processed)",
             )
 
         # Draw confirmed ROIs (stored in PROC space → scale up to DISPLAY)
         sx, sy = DISPLAY_W / PROC_W, DISPLAY_H / PROC_H
         for idx, roi in enumerate(self.rois):
             if roi is not None:
-                dr = QRect(
-                    int(roi.x()      * sx), int(roi.y()      * sy),
-                    int(roi.width()  * sx), int(roi.height() * sy),
-                )
+                dc_x = roi.x()      * sx
+                dc_y = roi.y()      * sy
+                dc_w = roi.width()  * sx
+                dc_h = roi.height() * sy
+                dc_cx = dc_x + dc_w / 2.0
+                dc_cy = dc_y + dc_h / 2.0
+                angle = self.roi_angles[idx]
                 color = ROI_COLORS[idx]
                 pen = QPen(color, 2, Qt.SolidLine)
                 painter.setPen(pen)
                 painter.setBrush(Qt.NoBrush)
-                painter.drawRect(dr)
-                # Label tag
                 painter.setFont(QFont("Helvetica Neue", 8, QFont.Bold))
-                tag_rect = QRect(dr.x(), dr.y(), 36, 16)
-                painter.fillRect(tag_rect, QBrush(color))
-                painter.setPen(QColor("#1e1e2e"))
-                painter.drawText(tag_rect, Qt.AlignCenter, ROI_LABELS[idx])
+                if abs(angle) > 0.5:
+                    painter.save()
+                    painter.translate(dc_cx, dc_cy)
+                    painter.rotate(angle)
+                    painter.drawRect(int(-dc_w / 2), int(-dc_h / 2), int(dc_w), int(dc_h))
+                    tag_rect = QRect(int(-dc_w / 2), int(-dc_h / 2), 36, 16)
+                    painter.fillRect(tag_rect, QBrush(color))
+                    painter.setPen(QColor("#1e1e2e"))
+                    painter.drawText(tag_rect, Qt.AlignCenter, ROI_LABELS[idx])
+                    painter.restore()
+                else:
+                    dr = QRect(int(dc_x), int(dc_y), int(dc_w), int(dc_h))
+                    painter.drawRect(dr)
+                    tag_rect = QRect(dr.x(), dr.y(), 36, 16)
+                    painter.fillRect(tag_rect, QBrush(color))
+                    painter.setPen(QColor("#1e1e2e"))
+                    painter.drawText(tag_rect, Qt.AlignCenter, ROI_LABELS[idx])
 
         # Draw live ROI being drawn (already in display space)
         if self._roi_live is not None and self._roi_mode >= 0:

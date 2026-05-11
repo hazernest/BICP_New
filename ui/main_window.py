@@ -1,6 +1,7 @@
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QSplitter, QLabel, QFrame, QGroupBox, QSlider, QSpinBox,
+    QScrollArea,
 )
 from PyQt5.QtCore import Qt
 
@@ -142,10 +143,15 @@ class MainWindow(QMainWindow):
 
         left_layout.addStretch()
 
-        # Wrap cameras_widget so it is centred horizontally and vertically
-        centre_outer.addStretch()
-        centre_outer.addWidget(cameras_widget, 0, Qt.AlignHCenter)
-        centre_outer.addStretch()
+        # Wrap cameras_widget in a scroll area so both panels are always reachable
+        scroll = QScrollArea()
+        scroll.setWidget(cameras_widget)
+        scroll.setWidgetResizable(False)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        centre_outer.addWidget(scroll)
 
         # ── Right: vision settings panel ──
         self.settings = SettingsPanel(self.camera1, self.camera2)
