@@ -1,14 +1,87 @@
+import time
 import cv2
 import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
     QPushButton, QLabel, QGroupBox, QScrollArea, QSlider, QCheckBox, QFrame,
-    QListWidget, QListWidgetItem, QInputDialog, QMessageBox,
+    QListWidget, QListWidgetItem, QInputDialog, QMessageBox, QSizePolicy,
 )
-from PyQt5.QtCore import Qt, QRect, pyqtSignal
-from PyQt5.QtGui import QPixmap, QImage, QFont
+from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint
+from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor
 
 from vision.pipeline import VisionPipeline
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Overlay helpers
+# ──────────────────────────────────────────────────────────────────────
+
+def _draw_inspection_time(img: np.ndarray, elapsed_ms: float) -> None:
+    """Draw inspection elapsed time in the bottom-right corner of the overlay."""
+    text = f"Insp: {elapsed_ms:.1f} ms"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.42
+    thickness = 1
+    (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+    h, w = img.shape[:2]
+    margin = 6
+    x = w - tw - margin
+    y = h - margin
+    # Dark background pill
+    cv2.rectangle(img, (x - 3, y - th - 3), (x + tw + 3, y + baseline + 1),
+                  (15, 15, 25), -1)
+    cv2.putText(img, text, (x, y), font, scale, (180, 220, 255), thickness,
+                cv2.LINE_AA)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Two-option direction toggle (Up/Down or Left/Right)
+# ──────────────────────────────────────────────────────────────────────
+
+class DirectionToggle(QWidget):
+    """A compact two-button toggle that selects between two labelled options.
+
+    Emits `changed(str)` with the currently selected option string.
+    """
+    changed = pyqtSignal(str)
+
+    _ACTIVE   = "background:#4a9eff; color:#ffffff; font-size:11px; font-weight:bold; border-radius:3px; padding:2px 6px;"
+    _INACTIVE = "background:#2a2a2a; color:#888888; font-size:11px; border-radius:3px; padding:2px 6px;"
+
+    def __init__(self, opt_a: str, opt_b: str, default: str = None, parent=None):
+        super().__init__(parent)
+        self._opts = (opt_a, opt_b)
+        self._current = default or opt_a
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3)
+        self._btns = {}
+        for opt in (opt_a, opt_b):
+            btn = QPushButton(opt.capitalize())
+            btn.setFixedHeight(22)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _, o=opt: self._select(o))
+            row.addWidget(btn)
+            self._btns[opt] = btn
+        self._refresh()
+
+    def _select(self, opt: str):
+        if self._current != opt:
+            self._current = opt
+            self._refresh()
+            self.changed.emit(opt)
+
+    def _refresh(self):
+        for opt, btn in self._btns.items():
+            btn.setStyleSheet(self._ACTIVE if opt == self._current else self._INACTIVE)
+
+    def value(self) -> str:
+        return self._current
+
+    def set_value(self, opt: str):
+        if opt in self._btns and opt != self._current:
+            self._current = opt
+            self._refresh()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -313,9 +386,8 @@ class LearnTab(QWidget):
 
 class RoiTab(QWidget):
     """
-    Per-ROI tab: Draw ROI button, live preview, and per-defect tuning sliders.
-    ROI is automatically clipped to the terminal outline bbox from Learn.
-    Defect params are pushed to the shared pipeline on every slider change.
+    Per-ROI tab: Draw ROI, learn no-wire reference, set H/V baselines, wire threshold.
+    Both ROI 1 and ROI 2 use the same wire-measurement approach.
     """
 
     def __init__(self, camera_panel, camera_id: int, roi_index: int,
@@ -330,8 +402,8 @@ class RoiTab(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
 
-        # ── ROI draw group ──
-        roi_group = QGroupBox(f"Region of Interest {roi_index + 1}")
+        # ── ROI draw / template preview group ──
+        roi_group = QGroupBox(f"Template Preview — ROI {roi_index + 1}")
         roi_inner = QVBoxLayout(roi_group)
         roi_inner.setContentsMargins(8, 8, 8, 8)
         roi_inner.setSpacing(6)
@@ -345,100 +417,172 @@ class RoiTab(QWidget):
         roi_inner.addWidget(self.draw_btn)
 
         self._roi_status = QLabel("Not set — draw a region on the camera view")
-        self._roi_status.setStyleSheet(
-            "color: #555555; font-size: 10px; padding: 2px;"
-        )
+        self._roi_status.setStyleSheet("color: #555555; font-size: 10px; padding: 2px;")
         self._roi_status.setWordWrap(True)
         roi_inner.addWidget(self._roi_status)
 
         self._transform_label = QLabel("")
-        self._transform_label.setStyleSheet(
-            "color: #777777; font-size: 10px; padding: 2px;"
-        )
+        self._transform_label.setStyleSheet("color: #777777; font-size: 10px; padding: 2px;")
         self._transform_label.setWordWrap(True)
         roi_inner.addWidget(self._transform_label)
 
         layout.addWidget(roi_group)
 
-        if roi_index == 0:
-            # ── Contamination sliders ──
-            contam_group = QGroupBox("Contamination Detection")
-            cl = QVBoxLayout(contam_group)
-            cl.setContentsMargins(10, 10, 10, 10)
-            cl.setSpacing(7)
+        # ── No-wire learn group ──
+        learn_group = QGroupBox("No-Wire Reference")
+        learn_inner = QVBoxLayout(learn_group)
+        learn_inner.setContentsMargins(8, 8, 8, 8)
+        learn_inner.setSpacing(6)
 
-            self.sl_dark_thresh = LabeledSlider("Dark pixel threshold", 10, 120, 45)
-            self.sl_texture_pct = LabeledSlider("Texture sensitivity",   70,  99, 87, unit="%")
-            self.sl_contam_min  = LabeledSlider("Min area (px)",          10, 500, 60)
+        hint = QLabel(
+            "Load an image with NO wire, then click Learn to\n"
+            "capture the bare terminal as a reference template."
+        )
+        hint.setStyleSheet("color: #777777; font-size: 10px;")
+        hint.setWordWrap(True)
+        learn_inner.addWidget(hint)
 
-            for sl in (self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min):
-                cl.addWidget(sl)
-            layout.addWidget(contam_group)
+        self.learn_no_wire_btn = QPushButton("Learn (No Wire)")
+        self.learn_no_wire_btn.setObjectName("learn_no_wire_btn")
+        self.learn_no_wire_btn.setMinimumHeight(30)
+        learn_inner.addWidget(self.learn_no_wire_btn)
 
-            # ── Corrosion sliders ──
-            corr_group = QGroupBox("Corrosion Detection")
-            corl = QVBoxLayout(corr_group)
-            corl.setContentsMargins(10, 10, 10, 10)
-            corl.setSpacing(7)
+        self._learn_status = QLabel("No-wire template: NOT SET")
+        self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+        self._learn_status.setWordWrap(True)
+        learn_inner.addWidget(self._learn_status)
 
-            self.sl_corr_min    = LabeledSlider("Min area (px)",         10, 500, 120)
-            self.sl_hue_expand  = LabeledSlider("Hue range expansion",    0,  30,   0)
+        # Histogram + range sliders
+        self._hist_widget = HistogramWidget()
+        learn_inner.addWidget(self._hist_widget)
+        self.sl_hist_lower = LabeledSlider("Lower bound", 0, 254, 0)
+        self.sl_hist_upper = LabeledSlider("Upper bound", 1, 255, 180)
+        learn_inner.addWidget(self.sl_hist_lower)
+        learn_inner.addWidget(self.sl_hist_upper)
 
-            for sl in (self.sl_corr_min, self.sl_hue_expand):
-                corl.addWidget(sl)
-            layout.addWidget(corr_group)
+        layout.addWidget(learn_group)
 
-            # ── Scratch sliders ──
-            scratch_group = QGroupBox("Scratch Detection")
-            scl = QVBoxLayout(scratch_group)
-            scl.setContentsMargins(10, 10, 10, 10)
-            scl.setSpacing(7)
+        # ── Baseline drawing group ──
+        baseline_group = QGroupBox("Measurement Baselines")
+        baseline_inner = QVBoxLayout(baseline_group)
+        baseline_inner.setContentsMargins(8, 8, 8, 8)
+        baseline_inner.setSpacing(6)
 
-            self.sl_scratch_aspect = LabeledSlider("Min aspect ratio ×10", 20, 80, 35)
-            self.sl_scratch_min    = LabeledSlider("Min area (px)",          5, 200, 30)
+        bl_hint = QLabel(
+            "Click a button then click on the ROI preview to set that baseline.\n"
+            "Cyan line = H baseline (wire height)\n"
+            "Magenta line = V baseline (wire thickness)"
+        )
+        bl_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        bl_hint.setWordWrap(True)
+        baseline_inner.addWidget(bl_hint)
 
-            for sl in (self.sl_scratch_aspect, self.sl_scratch_min):
-                scl.addWidget(sl)
-            layout.addWidget(scratch_group)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.set_h_btn = QPushButton("Set H Baseline")
+        self.set_h_btn.setMinimumHeight(28)
+        self.set_h_btn.setToolTip("Click then click the preview to set the horizontal (height) baseline")
+        self.set_v_btn = QPushButton("Set V Baseline")
+        self.set_v_btn.setMinimumHeight(28)
+        self.set_v_btn.setToolTip("Click then click the preview to set the vertical (thickness) baseline")
+        btn_row.addWidget(self.set_h_btn)
+        btn_row.addWidget(self.set_v_btn)
+        baseline_inner.addLayout(btn_row)
 
-            active_sliders = (
-                self.sl_dark_thresh, self.sl_texture_pct, self.sl_contam_min,
-                self.sl_corr_min,    self.sl_hue_expand,
-                self.sl_scratch_aspect, self.sl_scratch_min,
-            )
+        # Direction toggles
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
 
-        else:
-            # ── Wire Presence sliders (ROI 2 only) ──
-            wire_group = QGroupBox("Wire Presence Detection")
-            wl = QVBoxLayout(wire_group)
-            wl.setContentsMargins(10, 10, 10, 10)
-            wl.setSpacing(7)
+        h_dir_col = QVBoxLayout()
+        h_dir_col.setSpacing(2)
+        h_dir_lbl = QLabel("H direction")
+        h_dir_lbl.setStyleSheet("color: #888888; font-size: 10px;")
+        self.h_dir_toggle = DirectionToggle('up', 'down', default='up')
+        h_dir_col.addWidget(h_dir_lbl)
+        h_dir_col.addWidget(self.h_dir_toggle)
+        dir_row.addLayout(h_dir_col)
 
-            hint = QLabel(
-                "Measures how much wire fills this region.\n"
-                "Pixels darker than the threshold are counted as wire."
-            )
-            hint.setStyleSheet("color: #777777; font-size: 10px;")
-            hint.setWordWrap(True)
-            wl.addWidget(hint)
+        v_dir_col = QVBoxLayout()
+        v_dir_col.setSpacing(2)
+        v_dir_lbl = QLabel("V direction")
+        v_dir_lbl.setStyleSheet("color: #888888; font-size: 10px;")
+        self.v_dir_toggle = DirectionToggle('left', 'right', default='left')
+        v_dir_col.addWidget(v_dir_lbl)
+        v_dir_col.addWidget(self.v_dir_toggle)
+        dir_row.addLayout(v_dir_col)
 
-            self.sl_wire_thresh    = LabeledSlider("Wire threshold",  10, 220, 80)
-            self.sl_min_coverage   = LabeledSlider("Min coverage",     1, 100, 10, unit="%")
+        baseline_inner.addLayout(dir_row)
 
-            for sl in (self.sl_wire_thresh, self.sl_min_coverage):
-                wl.addWidget(sl)
-            layout.addWidget(wire_group)
+        self._baseline_status = QLabel("H: not set   V: not set")
+        self._baseline_status.setStyleSheet("color: #777777; font-size: 10px; padding: 2px;")
+        baseline_inner.addWidget(self._baseline_status)
 
-            active_sliders = (self.sl_wire_thresh, self.sl_min_coverage)
+        layout.addWidget(baseline_group)
+
+        # ── Wire detection threshold ──
+        wire_group = QGroupBox("Wire Detection")
+        wl = QVBoxLayout(wire_group)
+        wl.setContentsMargins(10, 10, 10, 10)
+        wl.setSpacing(7)
+        wire_hint = QLabel(
+            "Set the grayscale range of wire pixels using the histogram below."
+        )
+        wire_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        wire_hint.setWordWrap(True)
+        wl.addWidget(wire_hint)
+        self._wire_hist_widget = HistogramWidget()
+        wl.addWidget(self._wire_hist_widget)
+        self.sl_wire_lower = LabeledSlider("Wire lower bound", 0, 254, 0)
+        self.sl_wire_upper = LabeledSlider("Wire upper bound", 1, 255, 80)
+        wl.addWidget(self.sl_wire_lower)
+        wl.addWidget(self.sl_wire_upper)
+        layout.addWidget(wire_group)
+
+        # ── Current Preview ──
+        cur_group = QGroupBox("Current Preview")
+        cur_inner = QVBoxLayout(cur_group)
+        cur_inner.setContentsMargins(8, 8, 8, 8)
+        cur_inner.setSpacing(6)
+
+        cur_hint = QLabel(
+            "Load an image WITH wire, then click Update to see\n"
+            "the wire segmentation overlay and set baselines."
+        )
+        cur_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        cur_hint.setWordWrap(True)
+        cur_inner.addWidget(cur_hint)
+
+        self._current_preview = RoiPreviewLabel(roi_index)
+        cur_inner.addWidget(self._current_preview, alignment=Qt.AlignCenter)
+
+        self.update_preview_btn = QPushButton("Update Current Preview")
+        self.update_preview_btn.setMinimumHeight(28)
+        self.update_preview_btn.setToolTip(
+            "Update the preview with the current camera image and wire threshold overlay"
+        )
+        cur_inner.addWidget(self.update_preview_btn)
+
+        layout.addWidget(cur_group)
 
         layout.addStretch()
 
         # ── Connections ──
         self.draw_btn.clicked.connect(self._start_roi)
+        self.learn_no_wire_btn.clicked.connect(self._on_learn_no_wire)
+        self.set_h_btn.clicked.connect(lambda: self._preview.set_draw_mode('h'))
+        self.set_v_btn.clicked.connect(lambda: self._preview.set_draw_mode('v'))
+        self._preview.baseline_h_set.connect(self._on_baseline_h)
+        self._preview.baseline_v_set.connect(self._on_baseline_v)
+        self.h_dir_toggle.changed.connect(
+            lambda d: self.pipeline.set_roi_baseline_dir(self.roi_index, 'h', d))
+        self.v_dir_toggle.changed.connect(
+            lambda d: self.pipeline.set_roi_baseline_dir(self.roi_index, 'v', d))
         self.camera_panel.roi_drawn.connect(self._on_roi_drawn)
-
-        for sl in active_sliders:
-            sl.value_changed.connect(self._on_param_changed)
+        self.sl_wire_lower.value_changed.connect(self._on_wire_bounds_changed)
+        self.sl_wire_upper.value_changed.connect(self._on_wire_bounds_changed)
+        self.update_preview_btn.clicked.connect(self._on_update_current_preview)
+        self.sl_hist_lower.value_changed.connect(self._on_hist_bounds_changed)
+        self.sl_hist_upper.value_changed.connect(self._on_hist_bounds_changed)
 
         # Push initial defaults
         self.pipeline.set_roi_defect_params(self.roi_index, self.get_defect_params())
@@ -446,36 +590,122 @@ class RoiTab(QWidget):
     # ------------------------------------------------------------------
 
     def get_defect_params(self) -> dict:
-        if self.roi_index == 0:
-            return {
-                "dark_thresh":      self.sl_dark_thresh.value(),
-                "texture_pct":      self.sl_texture_pct.value(),
-                "contam_min_px":    self.sl_contam_min.value(),
-                "corr_min_px":      self.sl_corr_min.value(),
-                "hue_expand":       self.sl_hue_expand.value(),
-                "min_aspect":       self.sl_scratch_aspect.value() / 10.0,
-                "scratch_min_area": self.sl_scratch_min.value(),
-            }
-        else:
-            return {
-                "wire_thresh":      self.sl_wire_thresh.value(),
-                "min_coverage_pct": self.sl_min_coverage.value(),
-            }
+        return {
+            "wire_lower": self.sl_wire_lower.value(),
+            "wire_upper": self.sl_wire_upper.value(),
+        }
 
     def _start_roi(self):
         self.camera_panel.start_roi_drawing(self.roi_index)
-        self._roi_status.setText(
-            f"Click and drag on Camera {self.camera_id} view…"
-        )
-        self._roi_status.setStyleSheet(
-            "color: #aaaaaa; font-size: 10px; padding: 2px;"
-        )
+        self._roi_status.setText(f"Click and drag on Camera {self.camera_id} view…")
+        self._roi_status.setStyleSheet("color: #aaaaaa; font-size: 10px; padding: 2px;")
+
+    def _on_hist_bounds_changed(self, _=None):
+        lower = self.sl_hist_lower.value()
+        upper = self.sl_hist_upper.value()
+        # Enforce lower < upper
+        if lower >= upper:
+            if upper < 255:
+                self.sl_hist_upper._slider.setValue(lower + 1)
+            else:
+                self.sl_hist_lower._slider.setValue(upper - 1)
+            lower = self.sl_hist_lower.value()
+            upper = self.sl_hist_upper.value()
+        self._hist_widget.set_bounds(lower, upper)
+        self.pipeline.update_roi_edge_mask(self.roi_index, lower, upper)
+        self._update_template_preview()
+
+    def _update_template_preview(self):
+        """Rebuild the template preview image with the histogram range highlighted."""
+        tmpl_gray = self.pipeline._roi_no_wire_template[self.roi_index]
+        if tmpl_gray is None:
+            return
+        lower = self.sl_hist_lower.value()
+        upper = self.sl_hist_upper.value()
+        preview = cv2.cvtColor(tmpl_gray, cv2.COLOR_GRAY2BGR)
+        # Tint pixels inside [lower, upper] range in green
+        in_range = (tmpl_gray >= lower) & (tmpl_gray <= upper)
+        tint = np.zeros_like(preview)
+        tint[in_range] = (60, 200, 80)
+        cv2.addWeighted(tint, 0.45, preview, 0.55, 0, dst=preview)
+        # Draw outer contour (green) and hole contours (red) from stored mask
+        edge_mask = self.pipeline._roi_edge_mask[self.roi_index]
+        if edge_mask is not None:
+            em = cv2.resize(edge_mask, (tmpl_gray.shape[1], tmpl_gray.shape[0]),
+                            interpolation=cv2.INTER_NEAREST)
+            cnts, hier = cv2.findContours(em, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            if hier is not None:
+                outer = [cnts[i] for i in range(len(cnts)) if hier[0][i][3] < 0]
+                holes = [cnts[i] for i in range(len(cnts)) if hier[0][i][3] >= 0]
+                cv2.drawContours(preview, outer, -1, (0, 255, 80), 1)   # bright green
+                cv2.drawContours(preview, holes, -1, (0, 0, 255), 1)    # red
+        self._preview.update_from_image(preview)
+
+    def _on_learn_no_wire(self):
+        img = self.camera_panel.original_image
+        lower = self.sl_hist_lower.value()
+        upper = self.sl_hist_upper.value()
+        msg = self.pipeline.learn_roi_no_wire(img, self.roi_index, lower, upper)
+        learned = self.pipeline.roi_no_wire_learned[self.roi_index]
+        if learned:
+            self._learn_status.setText("No-wire template: SET  \u2713")
+            self._learn_status.setStyleSheet("color: #44aa44; font-size: 10px; padding: 2px;")
+            # Populate histogram with the template's grayscale distribution
+            tmpl_gray = self.pipeline._roi_no_wire_template[self.roi_index]
+            if tmpl_gray is not None:
+                self._hist_widget.set_image(tmpl_gray)
+                self._hist_widget.set_bounds(self.sl_hist_lower.value(), self.sl_hist_upper.value())
+            # Show range-highlighted template preview
+            self._update_template_preview()
+        else:
+            self._learn_status.setText(f"No-wire template: NOT SET — {msg}")
+            self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+
+    def _on_wire_bounds_changed(self, _=None):
+        lower = self.sl_wire_lower.value()
+        upper = self.sl_wire_upper.value()
+        # Enforce lower < upper
+        if lower >= upper:
+            if upper < 255:
+                self.sl_wire_upper._slider.setValue(lower + 1)
+            else:
+                self.sl_wire_lower._slider.setValue(upper - 1)
+            lower = self.sl_wire_lower.value()
+            upper = self.sl_wire_upper.value()
+        self._wire_hist_widget.set_bounds(lower, upper)
+        self.pipeline.set_roi_defect_params(self.roi_index, self.get_defect_params())
+        self._on_update_current_preview()
+
+    def _on_update_current_preview(self):
+        crop = self.camera_panel.get_roi_crop(self.roi_index)
+        if crop is not None:
+            # Populate wire histogram from live crop
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+            self._wire_hist_widget.set_image(gray)
+            self._wire_hist_widget.set_bounds(
+                self.sl_wire_lower.value(), self.sl_wire_upper.value())
+            rendered = self.pipeline.render_wire_preview(crop, self.roi_index)
+            self._current_preview.update_from_image(rendered)
+
+    def _on_baseline_h(self, frac: float):
+        self.pipeline.set_roi_baseline(self.roi_index, 'h', frac)
+        self._update_baseline_status()
+
+    def _on_baseline_v(self, frac: float):
+        self.pipeline.set_roi_baseline(self.roi_index, 'v', frac)
+        self._update_baseline_status()
+
+    def _update_baseline_status(self):
+        h = self.pipeline._roi_baseline_h[self.roi_index]
+        v = self.pipeline._roi_baseline_v[self.roi_index]
+        h_txt = f"{h:.2f}" if h is not None else "not set"
+        v_txt = f"{v:.2f}" if v is not None else "not set"
+        self._baseline_status.setText(f"H: {h_txt}   V: {v_txt}")
 
     def _on_roi_drawn(self, camera_id: int, roi_index: int, rect: QRect):
         if camera_id != self.camera_id or roi_index != self.roi_index:
             return
 
-        # Clip ROI to terminal bounding box so it stays on the terminal
         bbox = self.pipeline.terminal_bbox
         if bbox is not None:
             bx, by, bw, bh = bbox
@@ -486,8 +716,6 @@ class RoiTab(QWidget):
                 rect = clipped
                 self.camera_panel.rois[self.roi_index] = rect
                 self.camera_panel.update()
-            # Store pixel offsets from terminal centre — used for rotation-aware
-            # re-projection during Inspect (matched with template matching).
             term_cx = bx + bw / 2.0
             term_cy = by + bh / 2.0
             roi_cx  = rect.x() + rect.width()  / 2.0
@@ -498,13 +726,11 @@ class RoiTab(QWidget):
                  float(rect.width()), float(rect.height())),
             )
         else:
-            # No template yet — no re-projection possible
             self.pipeline.set_roi_relative(self.roi_index, None)
 
         crop = self.camera_panel.get_roi_crop(self.roi_index)
         self._preview.update_from_image(crop)
 
-        # Show locked offset from template centre
         rel = self.pipeline._roi_relative[self.roi_index]
         if rel is not None:
             rel_cx, rel_cy, w_px, h_px = rel
@@ -515,17 +741,15 @@ class RoiTab(QWidget):
             self._transform_label.setText("")
 
         bound_note = " (locked to template)" if bbox is not None else ""
-        self._roi_status.setText(
-            f"{rect.width()} \u00d7 {rect.height()} px{bound_note}"
-        )
-        self._roi_status.setStyleSheet(
-            "color: #aaaaaa; font-size: 10px; padding: 2px;"
-        )
+        self._roi_status.setText(f"{rect.width()} \u00d7 {rect.height()} px{bound_note}")
+        self._roi_status.setStyleSheet("color: #aaaaaa; font-size: 10px; padding: 2px;")
 
         self.pipeline.set_roi_defect_params(self.roi_index, self.get_defect_params())
 
     def _on_param_changed(self, _: int):
         self.pipeline.set_roi_defect_params(self.roi_index, self.get_defect_params())
+        # Live-update current preview when any param slider moves
+        self._on_update_current_preview()
 
     def refresh_transform(self):
         """Called by InspectionTab after each Inspect to show the latest match transform."""
@@ -537,15 +761,104 @@ class RoiTab(QWidget):
                 f"Offset from template centre: ({rel_cx:+.1f}, {rel_cy:+.1f}) px\n"
                 f"Last match \u0394: ({dx:+.1f}, {dy:+.1f}) px  |  \u0394 Rotation: {angle:+.1f}\u00b0"
             )
+        # Sync learn status in case reset_reference was called
+        learned = self.pipeline.roi_no_wire_learned[self.roi_index]
+        if learned:
+            self._learn_status.setText("No-wire template: SET  ✓")
+            self._learn_status.setStyleSheet("color: #44aa44; font-size: 10px; padding: 2px;")
+        else:
+            self._learn_status.setText("No-wire template: NOT SET")
+            self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+        self._update_baseline_status()
+        # Refresh current preview so baseline lines stay in sync
+        self._on_update_current_preview()
 
 
 # ──────────────────────────────────────────────────────────────────────
-# ROI preview label
+# Histogram widget for no-wire template
+# ──────────────────────────────────────────────────────────────────────
+
+class HistogramWidget(QWidget):
+    """Draws a grayscale histogram of the no-wire template with lower/upper markers.
+
+    Bars inside the selected [lower, upper] range are drawn in green;
+    bars outside are drawn in dark grey.
+    A cyan vertical line marks *lower* and an orange line marks *upper*.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hist = None          # normalised float array, shape (256,)
+        self._lower: int = 0
+        self._upper: int = 255
+        self.setMinimumHeight(64)
+        self.setMaximumHeight(80)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setToolTip(
+            "Grayscale histogram of the no-wire template.\n"
+            "Cyan line = lower bound   Orange line = upper bound\n"
+            "Green bars = pixels inside the selected range."
+        )
+
+    def set_image(self, gray: np.ndarray):
+        """Compute and cache the normalised histogram from a grayscale image."""
+        if gray is None or gray.size == 0:
+            self._hist = None
+        else:
+            hist = cv2.calcHist([gray], [0], None, [256], [0, 256]).flatten().astype(float)
+            mx = hist.max()
+            self._hist = hist / mx if mx > 0 else hist
+        self.update()
+
+    def set_bounds(self, lower: int, upper: int):
+        self._lower = int(lower)
+        self._upper = int(upper)
+        self.update()
+
+    def clear(self):
+        self._hist = None
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        w, h = self.width(), self.height()
+        bar_area = h - 2
+
+        painter.fillRect(0, 0, w, h, QColor(28, 28, 28))
+
+        if self._hist is not None:
+            bar_w = w / 256.0
+            for i, val in enumerate(self._hist):
+                bh = max(1, int(val * bar_area))
+                bx = int(i * bar_w)
+                bw = max(1, int((i + 1) * bar_w) - bx)
+                color = QColor(75, 170, 90) if self._lower <= i <= self._upper else QColor(60, 60, 60)
+                painter.fillRect(bx, h - bh, bw, bh, color)
+
+        # Lower bound marker (cyan)
+        lx = max(1, int(self._lower / 255.0 * (w - 1)))
+        painter.setPen(QPen(QColor(0, 210, 230), 2))
+        painter.drawLine(lx, 0, lx, h)
+
+        # Upper bound marker (orange)
+        ux = min(w - 2, int(self._upper / 255.0 * (w - 1)))
+        painter.setPen(QPen(QColor(240, 140, 30), 2))
+        painter.drawLine(ux, 0, ux, h)
+
+        painter.end()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# ROI preview label (interactive — supports H/V baseline drawing)
 # ──────────────────────────────────────────────────────────────────────
 
 class RoiPreviewLabel(QLabel):
     PREVIEW_W = 192
     PREVIEW_H = 108
+
+    # Emits normalized fraction [0,1] within the ROI crop
+    baseline_h_set = pyqtSignal(float)   # y fraction → horizontal line
+    baseline_v_set = pyqtSignal(float)   # x fraction → vertical line
 
     def __init__(self, roi_index: int, parent=None):
         super().__init__(parent)
@@ -555,7 +868,25 @@ class RoiPreviewLabel(QLabel):
         self.setStyleSheet(
             "background-color: #111111; border: 1px solid #333333; border-radius: 0px;"
         )
+        self._draw_mode: str = None        # 'h', 'v', or None
+        self._baseline_h_px: int = None    # pixel y in preview coords
+        self._baseline_v_px: int = None    # pixel x in preview coords
         self._set_empty()
+
+    def set_draw_mode(self, mode: str):
+        """Activate 'h' or 'v' draw mode; next click sets that baseline."""
+        self._draw_mode = mode
+        if mode == 'h':
+            self.setCursor(Qt.SplitVCursor)
+        elif mode == 'v':
+            self.setCursor(Qt.SplitHCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+
+    def clear_baselines(self):
+        self._baseline_h_px = None
+        self._baseline_v_px = None
+        self.update()
 
     def _set_empty(self):
         self.setPixmap(QPixmap())
@@ -579,6 +910,44 @@ class RoiPreviewLabel(QLabel):
             "background-color: #111111; border: 1px solid #444444; border-radius: 0px;"
         )
 
+    # ------------------------------------------------------------------
+    # Interactive baseline drawing
+    # ------------------------------------------------------------------
+
+    def mousePressEvent(self, event):
+        if self._draw_mode == 'h' and event.button() == Qt.LeftButton:
+            self._baseline_h_px = max(0, min(self.PREVIEW_H - 1, event.y()))
+            frac = self._baseline_h_px / self.PREVIEW_H
+            self._draw_mode = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            self.baseline_h_set.emit(frac)
+        elif self._draw_mode == 'v' and event.button() == Qt.LeftButton:
+            self._baseline_v_px = max(0, min(self.PREVIEW_W - 1, event.x()))
+            frac = self._baseline_v_px / self.PREVIEW_W
+            self._draw_mode = None
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            self.baseline_v_set.emit(frac)
+        else:
+            super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._baseline_h_px is None and self._baseline_v_px is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        if self._baseline_h_px is not None:
+            pen = QPen(QColor(0, 255, 255), 1)   # cyan — H baseline
+            painter.setPen(pen)
+            painter.drawLine(0, self._baseline_h_px, self.PREVIEW_W - 1, self._baseline_h_px)
+        if self._baseline_v_px is not None:
+            pen = QPen(QColor(255, 0, 255), 1)   # magenta — V baseline
+            painter.setPen(pen)
+            painter.drawLine(self._baseline_v_px, 0, self._baseline_v_px, self.PREVIEW_H - 1)
+        painter.end()
+
 
 # ──────────────────────────────────────────────────────────────────────
 # Inspection sub-tab for one camera
@@ -587,8 +956,8 @@ class RoiPreviewLabel(QLabel):
 
 class CriteriaTab(QWidget):
     """
-    Stand-alone tab for selecting which defect checks run during Inspection.
-    All items are checked by default. InspectionTab reads this via get_enabled_checks().
+    Stand-alone tab for selecting which checks run during Inspection.
+    InspectionTab reads this via get_enabled_checks().
     """
 
     def __init__(self, parent=None):
@@ -599,46 +968,26 @@ class CriteriaTab(QWidget):
 
         def _section_label(text, color):
             lbl = QLabel(text)
-            lbl.setStyleSheet(
-                f"color: {color}; font-size: 11px; font-weight: bold;"
-            )
+            lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: bold;")
             return lbl
 
-        # ── Measurements ──
-        meas_group = QGroupBox("Measurements")
-        ml = QVBoxLayout(meas_group)
-        ml.setContentsMargins(10, 10, 10, 8)
-        ml.setSpacing(5)
-        ml.addWidget(_section_label("Applied to every active ROI", "#777777"))
-        self.chk_crimp   = QCheckBox("Crimp Height")
-        self.chk_strip   = QCheckBox("Strip Length")
-        self.chk_strands = QCheckBox("Strand Count")
-        for chk in (self.chk_crimp, self.chk_strip, self.chk_strands):
-            chk.setChecked(True)
-            ml.addWidget(chk)
-        layout.addWidget(meas_group)
-
-        # ── ROI 1 defects ──
-        roi1_group = QGroupBox("ROI 1 Defects")
+        # ── ROI wire measurement ──
+        roi1_group = QGroupBox("ROI 1 — Wire Measurement")
         r1l = QVBoxLayout(roi1_group)
         r1l.setContentsMargins(10, 10, 10, 8)
         r1l.setSpacing(5)
-        r1l.addWidget(_section_label("Defect types inspected in ROI 1", "#777777"))
-        self.chk_roi1_contam  = QCheckBox("Contamination")
-        self.chk_roi1_corr    = QCheckBox("Corrosion")
-        self.chk_roi1_scratch = QCheckBox("Scratch")
-        for chk in (self.chk_roi1_contam, self.chk_roi1_corr, self.chk_roi1_scratch):
-            chk.setChecked(True)
-            r1l.addWidget(chk)
+        r1l.addWidget(_section_label("Wire measurement in ROI 1", "#777777"))
+        self.chk_roi1_wire = QCheckBox("Wire Measurement (H + V)")
+        self.chk_roi1_wire.setChecked(True)
+        r1l.addWidget(self.chk_roi1_wire)
         layout.addWidget(roi1_group)
 
-        # ── ROI 2 wire presence ──
-        roi2_group = QGroupBox("ROI 2 — Wire Presence")
+        roi2_group = QGroupBox("ROI 2 — Wire Measurement")
         r2l = QVBoxLayout(roi2_group)
         r2l.setContentsMargins(10, 10, 10, 8)
         r2l.setSpacing(5)
-        r2l.addWidget(_section_label("Measurement performed in ROI 2", "#777777"))
-        self.chk_roi2_wire = QCheckBox("Wire Coverage %")
+        r2l.addWidget(_section_label("Wire measurement in ROI 2", "#777777"))
+        self.chk_roi2_wire = QCheckBox("Wire Measurement (H + V)")
         self.chk_roi2_wire.setChecked(True)
         r2l.addWidget(self.chk_roi2_wire)
         layout.addWidget(roi2_group)
@@ -647,18 +996,9 @@ class CriteriaTab(QWidget):
 
     def get_enabled_checks(self) -> dict:
         return {
-            "crimp_height": self.chk_crimp.isChecked(),
-            "strip_length": self.chk_strip.isChecked(),
-            "strand_count": self.chk_strands.isChecked(),
             "roi": [
-                {
-                    "contamination": self.chk_roi1_contam.isChecked(),
-                    "corrosion":     self.chk_roi1_corr.isChecked(),
-                    "scratch":       self.chk_roi1_scratch.isChecked(),
-                },
-                {
-                    "wire_presence": self.chk_roi2_wire.isChecked(),
-                },
+                {"wire_measurement": self.chk_roi1_wire.isChecked()},
+                {"wire_measurement": self.chk_roi2_wire.isChecked()},
             ],
         }
 
@@ -808,10 +1148,13 @@ class InspectionTab(QWidget):
             )
             return
         self.status_label.setText("Running Inspection pipeline…")
+        t0 = time.perf_counter()
         result_img, report, abs_rois = self.pipeline.inspect(
             img, self.camera_panel.rois, self._get_enabled_checks()
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
         if result_img is not None:
+            _draw_inspection_time(result_img, elapsed_ms)
             self.camera_panel.set_overlay(result_img)
         # Re-apply projected ROI boxes (abs_rois: (cx, cy, w, h, angle) per slot)
         for i, roi_def in enumerate(abs_rois):
@@ -1025,10 +1368,13 @@ class DualInspectionTab(QWidget):
             if not has_rois:
                 reports.append(f"Camera {cam_num}: No ROIs defined.")
                 continue
+            t0 = time.perf_counter()
             result_img, report, abs_rois = pipeline.inspect(
                 img, cam_panel.rois, criteria_tab.get_enabled_checks()
             )
+            elapsed_ms = (time.perf_counter() - t0) * 1000
             if result_img is not None:
+                _draw_inspection_time(result_img, elapsed_ms)
                 cam_panel.set_overlay(result_img)
             # abs_rois: list of (cx, cy, w, h, angle) or None per slot
             for i, roi_def in enumerate(abs_rois):

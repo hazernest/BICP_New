@@ -26,11 +26,6 @@ def _make_camera_settings_panel(camera_id: int) -> QWidget:
     sep.setStyleSheet("color: #333333;")
     layout.addWidget(sep)
 
-    notice = QLabel("Camera not connected.\nSliders are placeholders.")
-    notice.setStyleSheet("color: #555555; font-size: 10px;")
-    notice.setWordWrap(True)
-    layout.addWidget(notice)
-
     def _slider_row(label: str, lo: int, hi: int, default: int, unit: str = "") -> QWidget:
         grp = QGroupBox(label)
         inner = QVBoxLayout(grp)

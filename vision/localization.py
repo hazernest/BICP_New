@@ -70,28 +70,51 @@ def detect_terminal(
     return largest, bbox
 
 
+def _gradient_map(gray: np.ndarray) -> np.ndarray:
+    """Normalised Sobel gradient magnitude (uint8).
+
+    Using gradient magnitude instead of raw intensity makes template matching
+    invariant to global brightness and moderate contrast shifts.
+    """
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    cv2.normalize(mag, mag, 0, 255, cv2.NORM_MINMAX)
+    return mag.astype(np.uint8)
+
+
 def match_template_rotated(
     img_gray: np.ndarray,
     template_gray: np.ndarray,
     angle_range: int = 20,
     angle_step: int = 2,
-) -> Tuple[Optional[Tuple[int, int]], float, float]:
+) -> Tuple[Optional[Tuple[float, float]], float, float]:
     """
-    Slide a rotation-tested copy of template_gray over img_gray to find the
-    best (translation + rotation) match using normalised cross-correlation.
+    Gradient-based, coarse-to-fine rotation template matching with
+    sub-pixel peak refinement.
+
+    Improvements over raw-pixel matching:
+    - Sobel gradient magnitude preprocessing: invariant to global
+      brightness / exposure changes.
+    - Two-stage angle search: coarse sweep at `angle_step`, then 1-degree
+      refinement around the best coarse angle.  Better angular accuracy
+      with minimal extra computation.
+    - Sub-pixel peak localisation via parabolic interpolation on the
+      correlation response map.  Reduces position error to <0.5 px.
 
     Parameters
     ----------
     img_gray      : grayscale scene image
     template_gray : grayscale template (cropped from Learn image)
     angle_range   : search ± this many degrees
-    angle_step    : increment between tested angles (degrees)
+    angle_step    : coarse increment between tested angles (degrees)
 
     Returns
     -------
     (top_left, angle_deg, confidence)
-        top_left   – (x, y) of best-match top-left in img, or None on failure
-        angle_deg  – rotation angle (degrees CCW) applied to template
+        top_left   – (x, y) float sub-pixel top-left in img, or None
+        angle_deg  – CCW rotation applied to template for best match
         confidence – normalised match score [0..1]
     """
     if img_gray is None or template_gray is None:
@@ -99,26 +122,68 @@ def match_template_rotated(
 
     th, tw = template_gray.shape[:2]
     ih, iw = img_gray.shape[:2]
-
     if tw >= iw or th >= ih:
         return None, 0.0, 0.0
+
+    # Gradient magnitude features (lighting-invariant)
+    tmpl_feat  = _gradient_map(template_gray)
+    scene_feat = _gradient_map(img_gray)
+
+    center = (tw // 2, th // 2)
+    coarse_step = max(2, angle_step)
+    coarse_angles = list(range(-angle_range, angle_range + 1, coarse_step))
 
     best_val: float = -np.inf
     best_loc: Optional[Tuple[int, int]] = None
     best_angle: float = 0.0
-    center = (tw // 2, th // 2)
 
-    for angle in range(-angle_range, angle_range + 1, angle_step):
+    # ── Stage 1: coarse angle sweep ──
+    for angle in coarse_angles:
         M = cv2.getRotationMatrix2D(center, float(angle), 1.0)
         rotated = cv2.warpAffine(
-            template_gray, M, (tw, th),
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        result = cv2.matchTemplate(img_gray, rotated, cv2.TM_CCOEFF_NORMED)
+            tmpl_feat, M, (tw, th), borderMode=cv2.BORDER_CONSTANT)
+        result = cv2.matchTemplate(scene_feat, rotated, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(result)
         if max_val > best_val:
             best_val = max_val
             best_loc = max_loc
             best_angle = float(angle)
 
-    return best_loc, best_angle, float(best_val)
+    # ── Stage 2: fine 1° refinement around best coarse angle ──
+    for angle in range(int(best_angle) - coarse_step,
+                       int(best_angle) + coarse_step + 1):
+        if float(angle) in coarse_angles:
+            continue
+        M = cv2.getRotationMatrix2D(center, float(angle), 1.0)
+        rotated = cv2.warpAffine(
+            tmpl_feat, M, (tw, th), borderMode=cv2.BORDER_CONSTANT)
+        result = cv2.matchTemplate(scene_feat, rotated, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        if max_val > best_val:
+            best_val = max_val
+            best_loc = max_loc
+            best_angle = float(angle)
+
+    if best_loc is None:
+        return None, 0.0, 0.0
+
+    # ── Stage 3: sub-pixel peak refinement (parabolic interpolation) ──
+    M = cv2.getRotationMatrix2D(center, best_angle, 1.0)
+    rotated = cv2.warpAffine(
+        tmpl_feat, M, (tw, th), borderMode=cv2.BORDER_CONSTANT)
+    result = cv2.matchTemplate(scene_feat, rotated, cv2.TM_CCOEFF_NORMED)
+    px, py = best_loc
+    rh_r, rw_r = result.shape
+    sub_x, sub_y = float(px), float(py)
+    if 0 < px < rw_r - 1:
+        denom = (2.0 * result[py, px]
+                 - result[py, px - 1] - result[py, px + 1])
+        if abs(denom) > 1e-6:
+            sub_x = px + 0.5 * (result[py, px - 1] - result[py, px + 1]) / denom
+    if 0 < py < rh_r - 1:
+        denom = (2.0 * result[py, px]
+                 - result[py - 1, px] - result[py + 1, px])
+        if abs(denom) > 1e-6:
+            sub_y = py + 0.5 * (result[py - 1, px] - result[py + 1, px]) / denom
+
+    return (sub_x, sub_y), best_angle, float(best_val)
