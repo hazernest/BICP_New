@@ -82,7 +82,7 @@ class ChinaVisionCamera:
         self._mvsdk.CameraSetIspOutFormat(self._handle, pixel_format)
         self._mvsdk.CameraSetTriggerMode(self._handle, 0)
         self._mvsdk.CameraSetAeState(self._handle, 0)
-        self._mvsdk.CameraSetExposureTime(self._handle, 30 * 1000)
+        self._mvsdk.CameraSetExposureTime(self._handle, 500)
 
         resolution = self._capability.sResolutionRange
         frame_bytes = resolution.iWidthMax * resolution.iHeightMax * (1 if self._mono_camera else 3)
