@@ -1,3 +1,7 @@
+import cv2
+from datetime import datetime
+from pathlib import Path
+
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QSplitter, QLabel, QFrame, QGroupBox, QScrollArea,
@@ -20,6 +24,8 @@ class CameraHardwarePanel(QGroupBox):
     continuous_toggled = pyqtSignal(int, bool)
     selection_changed = pyqtSignal(int)
     refresh_requested = pyqtSignal()
+    capture_requested = pyqtSignal(int)
+    record_toggled = pyqtSignal(int, bool)
 
     def __init__(self, camera_id: int, parent=None):
         super().__init__(f"Camera {camera_id} Hardware", parent)
@@ -49,6 +55,17 @@ class CameraHardwarePanel(QGroupBox):
         self.refresh_btn.setMinimumHeight(28)
         layout.addWidget(self.refresh_btn)
 
+        media_row = QHBoxLayout()
+        media_row.setSpacing(6)
+        self.capture_btn = QPushButton("Capture")
+        self.capture_btn.setMinimumHeight(28)
+        self.record_btn = QPushButton("Record")
+        self.record_btn.setMinimumHeight(28)
+        self.record_btn.setCheckable(True)
+        media_row.addWidget(self.capture_btn)
+        media_row.addWidget(self.record_btn)
+        layout.addLayout(media_row)
+
         self.host_label = QLabel("Host NIC: -")
         self.host_label.setStyleSheet("color: #888888; font-size: 11px;")
         self.host_label.setWordWrap(True)
@@ -64,6 +81,8 @@ class CameraHardwarePanel(QGroupBox):
         self.continuous_toggle.toggled.connect(self._emit_continuous_toggled)
         self.device_combo.currentIndexChanged.connect(self._emit_selection_changed)
         self.refresh_btn.clicked.connect(self.refresh_requested.emit)
+        self.capture_btn.clicked.connect(self._emit_capture_requested)
+        self.record_btn.toggled.connect(self._emit_record_toggled)
 
     def set_devices(self, devices):
         current_ip = self.selected_camera_ip()
@@ -94,6 +113,19 @@ class CameraHardwarePanel(QGroupBox):
         self.hardware_toggle.blockSignals(True)
         self.hardware_toggle.setChecked(checked)
         self.hardware_toggle.blockSignals(False)
+
+    def set_recording(self, recording: bool):
+        self.record_btn.blockSignals(True)
+        self.record_btn.setChecked(recording)
+        self.record_btn.setText("Stop" if recording else "Record")
+        self.record_btn.blockSignals(False)
+
+    def _emit_capture_requested(self):
+        self.capture_requested.emit(self.camera_id)
+
+    def _emit_record_toggled(self, checked: bool):
+        self.record_btn.setText("Stop" if checked else "Record")
+        self.record_toggled.emit(self.camera_id, checked)
 
     def _emit_hardware_toggled(self, checked: bool):
         self.hardware_toggled.emit(self.camera_id, checked)
@@ -245,6 +277,13 @@ class MainWindow(QMainWindow):
         self._capture_timer = QTimer(self)
         self._capture_timer.setInterval(60)
         self._capture_timer.timeout.connect(self._poll_hardware_frame)
+        self._recording_writers = {1: None, 2: None}
+        self._recording_paths = {1: None, 2: None}
+        project_root = Path(__file__).resolve().parents[1]
+        self._capture_dir = project_root / "captures"
+        self._recording_dir = project_root / "recordings"
+        self._capture_dir.mkdir(parents=True, exist_ok=True)
+        self._recording_dir.mkdir(parents=True, exist_ok=True)
 
         # ── Far-left: camera hardware settings ──
         cam_settings_widget = QWidget()
@@ -343,6 +382,8 @@ class MainWindow(QMainWindow):
             panel.continuous_toggled.connect(self._on_continuous_toggled)
             panel.selection_changed.connect(self._on_device_selection_changed)
             panel.refresh_requested.connect(self.refresh_camera_devices)
+            panel.capture_requested.connect(self._on_capture_requested)
+            panel.record_toggled.connect(self._on_record_toggled)
 
         for tab in self._cam_settings_tabs.values():
             tab.settings_changed.connect(self._on_basic_settings_changed)
@@ -351,6 +392,8 @@ class MainWindow(QMainWindow):
         self._update_cam_settings_tabs()
 
     def closeEvent(self, event):
+        self._stop_recording(1)
+        self._stop_recording(2)
         self._stop_active_camera()
         super().closeEvent(event)
 
@@ -375,11 +418,13 @@ class MainWindow(QMainWindow):
             other_id = 2 if camera_id == 1 else 1
             other_panel = self._hardware_panels[other_id]
             if other_panel.is_hardware_enabled():
+                self._stop_recording(other_id)
                 other_panel.set_hardware_checked(False)
                 self._camera_panels[other_id].set_hardware_enabled(False)
                 other_panel.set_status("Drag-and-drop mode enabled.")
             self._activate_hardware_camera(camera_id)
         else:
+            self._stop_recording(camera_id)
             self._camera_panels[camera_id].set_hardware_enabled(False)
             self._hardware_panels[camera_id].set_status("Drag-and-drop mode enabled.")
             if self._active_camera_id == camera_id:
@@ -456,6 +501,107 @@ class MainWindow(QMainWindow):
         self._sync_tab_settings_from_camera(camera_id)
         self._update_cam_settings_tabs()
 
+    def _on_capture_requested(self, camera_id: int):
+        panel = self._hardware_panels[camera_id]
+        if self._active_camera_id != camera_id or self._active_hardware is None:
+            panel.set_status("Capture unavailable. Enable hardware for this camera first.")
+            return
+
+        frame = self._camera_panels[camera_id].original_image
+        if frame is None:
+            try:
+                frame = self._active_hardware.read_frame()
+            except ChinaVisionError as exc:
+                panel.set_status(str(exc))
+                return
+            if frame is None:
+                panel.set_status("Capture failed. No frame available from hardware.")
+                return
+            self._camera_panels[camera_id].set_frame(frame, emit_signal=True)
+
+        saved_path = self._save_capture_frame(camera_id, frame)
+        if saved_path is None:
+            panel.set_status("Capture failed. Could not save image file.")
+            return
+        panel.set_status(f"Captured raw frame: {saved_path.name}")
+
+    def _on_record_toggled(self, camera_id: int, enabled: bool):
+        if enabled:
+            self._start_recording(camera_id)
+        else:
+            self._stop_recording(camera_id)
+
+    def _save_capture_frame(self, camera_id: int, frame):
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        camera_dir = self._capture_dir / f"camera_{camera_id}"
+        camera_dir.mkdir(parents=True, exist_ok=True)
+        image_path = camera_dir / f"cam{camera_id}_{timestamp}.png"
+        ok = cv2.imwrite(str(image_path), frame)
+        return image_path if ok else None
+
+    def _start_recording(self, camera_id: int):
+        panel = self._hardware_panels[camera_id]
+        if self._active_camera_id != camera_id or self._active_hardware is None:
+            panel.set_recording(False)
+            panel.set_status("Record unavailable. Enable hardware for this camera first.")
+            return
+
+        if self._recording_writers[camera_id] is not None:
+            panel.set_recording(True)
+            return
+
+        if not panel.is_continuous_enabled():
+            panel.continuous_toggle.setChecked(True)
+
+        frame = self._camera_panels[camera_id].original_image
+        if frame is None:
+            try:
+                frame = self._active_hardware.read_frame()
+            except ChinaVisionError as exc:
+                panel.set_recording(False)
+                panel.set_status(str(exc))
+                return
+            if frame is None:
+                panel.set_recording(False)
+                panel.set_status("Record failed. No frame available from hardware.")
+                return
+            self._camera_panels[camera_id].set_frame(frame, emit_signal=True)
+
+        height, width = frame.shape[:2]
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        camera_dir = self._recording_dir / f"camera_{camera_id}"
+        camera_dir.mkdir(parents=True, exist_ok=True)
+        video_path = camera_dir / f"cam{camera_id}_{timestamp}.mp4"
+
+        writer = cv2.VideoWriter(
+            str(video_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            16.0,
+            (width, height),
+        )
+        if not writer.isOpened():
+            panel.set_recording(False)
+            panel.set_status("Record failed. Could not open video writer.")
+            return
+
+        self._recording_writers[camera_id] = writer
+        self._recording_paths[camera_id] = video_path
+        panel.set_recording(True)
+        panel.set_status(f"Recording raw stream: {video_path.name}")
+
+    def _stop_recording(self, camera_id: int):
+        writer = self._recording_writers[camera_id]
+        if writer is not None:
+            writer.release()
+        self._recording_writers[camera_id] = None
+        path = self._recording_paths[camera_id]
+        self._recording_paths[camera_id] = None
+        panel = self._hardware_panels.get(camera_id)
+        if panel is not None:
+            panel.set_recording(False)
+            if path is not None:
+                panel.set_status(f"Recording saved: {path.name}")
+
     def _selected_device(self, camera_id: int):
         selected_ip = self._hardware_panels[camera_id].selected_camera_ip()
         return next((device for device in self._devices if device.camera_ip == selected_ip), None)
@@ -470,6 +616,9 @@ class MainWindow(QMainWindow):
             self._camera_panels[self._active_camera_id].set_source_status("Hardware read failed")
             return
         if frame is not None:
+            writer = self._recording_writers.get(self._active_camera_id)
+            if writer is not None:
+                writer.write(frame)
             self._camera_panels[self._active_camera_id].set_frame(frame, emit_signal=True)
 
     def _poll_hardware_frame(self):
@@ -480,6 +629,8 @@ class MainWindow(QMainWindow):
     def _stop_active_camera(self):
         self._capture_timer.stop()
         self._continuous_camera_id = None
+        if self._active_camera_id is not None:
+            self._stop_recording(self._active_camera_id)
         if self._active_hardware is not None:
             self._active_hardware.close()
             self._active_hardware = None
@@ -511,7 +662,7 @@ class MainWindow(QMainWindow):
     def _sync_tab_settings_from_camera(self, camera_id: int):
         if self._active_camera_id != camera_id or self._active_hardware is None:
             return
-        exposure_us = 30000.0
+        exposure_us = 500.0
         gain = 64
         try:
             exposure_us = float(self._active_hardware.get_setting("ExposureTime"))
