@@ -192,6 +192,8 @@ class LearnTab(QWidget):
     pipeline, plus a Learn button and a Reset button.
     """
 
+    mode_changed = pyqtSignal(str)
+
     def __init__(self, camera_panel, camera_id: int, pipeline: VisionPipeline, parent=None):
         super().__init__(parent)
         self.camera_panel = camera_panel
@@ -326,6 +328,7 @@ class LearnTab(QWidget):
         result = self.pipeline.learn(img, self.get_params())
         if result is not None:
             self.camera_panel.set_overlay(result)
+            self.mode_changed.emit("learn")
             if not silent:
                 self.status_label.setText("Learn complete.")
             # Update transform label
@@ -375,6 +378,7 @@ class LearnTab(QWidget):
     def on_reset(self):
         self.pipeline.reset_reference()
         self.camera_panel.reset_overlay()
+        self.mode_changed.emit("none")
         self.status_label.setText("Overlay cleared. Template reset.")
         self.transform_label.setText("")
         self._update_template_preview(None)
@@ -1004,6 +1008,8 @@ class CriteriaTab(QWidget):
 
 
 class InspectionTab(QWidget):
+    mode_changed = pyqtSignal(str)
+
     def __init__(self, camera_panel, camera_id: int, pipeline: VisionPipeline,
                  criteria_tab: "CriteriaTab", roi_tabs: list = None, parent=None):
         super().__init__(parent)
@@ -1130,12 +1136,13 @@ class InspectionTab(QWidget):
             traceback.print_exc()
             self.status_label.setText(f"Inspection error: {exc}")
 
-    def _run_inspect(self):
+    def _run_inspect(self, silent: bool = False):
         img = self.camera_panel.original_image
         if img is None:
-            self.status_label.setText(
-                "No image loaded — drop a 640×480 image onto the camera view first."
-            )
+            if not silent:
+                self.status_label.setText(
+                    "No image loaded — drop a 640×480 image onto the camera view first."
+                )
             return
         # Allow inspect if any single ROI is defined (ROI 1, ROI 2, or both)
         has_rois = (
@@ -1143,11 +1150,13 @@ class InspectionTab(QWidget):
             or self.pipeline.has_roi_defined
         )
         if not has_rois:
-            self.status_label.setText(
-                "No ROIs defined — draw a region in the ROI 1 or ROI 2 tab first."
-            )
+            if not silent:
+                self.status_label.setText(
+                    "No ROIs defined — draw a region in the ROI 1 or ROI 2 tab first."
+                )
             return
-        self.status_label.setText("Running Inspection pipeline…")
+        if not silent:
+            self.status_label.setText("Running Inspection pipeline…")
         t0 = time.perf_counter()
         result_img, report, abs_rois = self.pipeline.inspect(
             img, self.camera_panel.rois, self._get_enabled_checks()
@@ -1156,6 +1165,7 @@ class InspectionTab(QWidget):
         if result_img is not None:
             _draw_inspection_time(result_img, elapsed_ms)
             self.camera_panel.set_overlay(result_img)
+            self.mode_changed.emit("inspect")
         # Re-apply projected ROI boxes (abs_rois: (cx, cy, w, h, angle) per slot)
         for i, roi_def in enumerate(abs_rois):
             if roi_def is not None:
@@ -1171,7 +1181,8 @@ class InspectionTab(QWidget):
             if roi_def is not None and i < len(self._roi_previews):
                 crop = self.camera_panel.get_roi_crop(i)
                 self._roi_previews[i].update_from_image(crop)
-        self.status_label.setText(report or "Inspection complete.")
+        if not silent:
+            self.status_label.setText(report or "Inspection complete.")
         # Update transform results panel
         dx, dy, angle = self.pipeline.last_transform
         ref = self.pipeline.ref_centre
@@ -1203,6 +1214,7 @@ class InspectionTab(QWidget):
 
     def on_reset(self):
         self.camera_panel.reset_overlay()
+        self.mode_changed.emit("none")
         self.status_label.setText("Overlay cleared.")
         self._template_transform_label.setText("—")
         for lbl in self._roi_transform_labels:
@@ -1217,6 +1229,8 @@ class CameraTab(QWidget):
 
         # One shared pipeline — Learn params and ROI defect params persist
         self.pipeline = VisionPipeline()
+        self._learn_live_enabled = False
+        self._inspect_live_enabled = False
 
         sub_tabs = QTabWidget()
 
@@ -1236,19 +1250,36 @@ class CameraTab(QWidget):
         self.criteria = CriteriaTab()
 
         # ── Inspection first ──
+        self.inspection_tab = InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
+                                            roi_tabs=[roi1, roi2])
         sub_tabs.addTab(
-            _wrap(InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
-                                roi_tabs=[roi1, roi2])),
+            _wrap(self.inspection_tab),
             "Inspection",
         )
 
         # ── Remaining tabs ──
-        sub_tabs.addTab(_wrap(LearnTab(camera_panel, camera_id, self.pipeline)), "Learn")
+        self.learn_tab = LearnTab(camera_panel, camera_id, self.pipeline)
+        sub_tabs.addTab(_wrap(self.learn_tab), "Learn")
         sub_tabs.addTab(_wrap(roi1), "ROI 1")
         sub_tabs.addTab(_wrap(roi2), "ROI 2")
         sub_tabs.addTab(_wrap(self.criteria), "Criteria")
 
+        self.learn_tab.mode_changed.connect(self._on_learn_mode_changed)
+        self.inspection_tab.mode_changed.connect(self._on_inspect_mode_changed)
+
         layout.addWidget(sub_tabs)
+
+    def _on_learn_mode_changed(self, mode: str):
+        self._learn_live_enabled = mode == "learn"
+
+    def _on_inspect_mode_changed(self, mode: str):
+        self._inspect_live_enabled = mode == "inspect"
+
+    def process_live_frame(self):
+        if self._inspect_live_enabled:
+            self.inspection_tab._run_inspect(silent=True)
+        elif self._learn_live_enabled:
+            self.learn_tab.on_learn(silent=True)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1256,6 +1287,8 @@ class CameraTab(QWidget):
 # ──────────────────────────────────────────────────────────────────────
 
 class DualInspectionTab(QWidget):
+    mode_changed = pyqtSignal(str)
+
     """
     Top-level Inspection tab — runs vision on both cameras simultaneously
     and shows ROI previews for both.
@@ -1353,7 +1386,7 @@ class DualInspectionTab(QWidget):
             traceback.print_exc()
             self.status_label.setText(f"Inspection error: {exc}")
 
-    def _run_inspect_all(self):
+    def _run_inspect_all(self, silent: bool = False):
         reports = []
         for cam_idx, (cam_panel, pipeline, criteria_tab) in enumerate(self._cams):
             cam_num = cam_idx + 1
@@ -1391,12 +1424,15 @@ class DualInspectionTab(QWidget):
                     crop = cam_panel.get_roi_crop(i)
                     self._roi_previews[cam_idx][i].update_from_image(crop)
             reports.append(f"Camera {cam_num}: {report or 'OK'}")
-        self.status_label.setText("\n".join(reports))
+        if not silent:
+            self.status_label.setText("\n".join(reports))
+        self.mode_changed.emit("dual-inspect")
 
     def on_reset_all(self):
         for cam_panel, _, _ in self._cams:
             cam_panel.reset_overlay()
         self.status_label.setText("Both cameras reset.")
+        self.mode_changed.emit("none")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1563,18 +1599,35 @@ class SettingsPanel(QWidget):
             scroll.setWidget(widget)
             return scroll
 
-        cam1_tab = CameraTab(camera1_panel, camera_id=1)
-        cam2_tab = CameraTab(camera2_panel, camera_id=2)
+        self.cam1_tab = CameraTab(camera1_panel, camera_id=1)
+        self.cam2_tab = CameraTab(camera2_panel, camera_id=2)
+        self._dual_live_enabled = False
 
-        dual = DualInspectionTab(
-            camera1_panel, cam1_tab.pipeline, cam1_tab.criteria,
-            camera2_panel, cam2_tab.pipeline, cam2_tab.criteria,
+        self.dual_tab = DualInspectionTab(
+            camera1_panel, self.cam1_tab.pipeline, self.cam1_tab.criteria,
+            camera2_panel, self.cam2_tab.pipeline, self.cam2_tab.criteria,
         )
 
         tabs = QTabWidget()
-        tabs.addTab(_scroll(dual), "Inspection")
-        tabs.addTab(cam1_tab, "Camera 1")
-        tabs.addTab(cam2_tab, "Camera 2")
+        tabs.addTab(_scroll(self.dual_tab), "Inspection")
+        tabs.addTab(self.cam1_tab, "Camera 1")
+        tabs.addTab(self.cam2_tab, "Camera 2")
         tabs.addTab(_RecipePlaceholder(), "Recipe")
 
         layout.addWidget(tabs)
+
+        self.dual_tab.mode_changed.connect(self._on_dual_mode_changed)
+        camera1_panel.image_loaded.connect(self._on_frame_loaded)
+        camera2_panel.image_loaded.connect(self._on_frame_loaded)
+
+    def _on_dual_mode_changed(self, mode: str):
+        self._dual_live_enabled = mode == "dual-inspect"
+
+    def _on_frame_loaded(self, camera_id: int):
+        if self._dual_live_enabled:
+            self.dual_tab._run_inspect_all(silent=True)
+            return
+        if camera_id == 1:
+            self.cam1_tab.process_live_frame()
+        elif camera_id == 2:
+            self.cam2_tab.process_live_frame()

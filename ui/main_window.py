@@ -1,79 +1,226 @@
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
-    QSplitter, QLabel, QFrame, QGroupBox, QSlider, QSpinBox,
-    QScrollArea,
+    QSplitter, QLabel, QFrame, QGroupBox, QScrollArea,
+    QCheckBox, QComboBox, QPushButton, QTabWidget, QSlider, QSpinBox,
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 
 from ui.camera_panel import CameraPanel
 from ui.settings_panel import SettingsPanel
+from vision.china_vision_sdk import (
+    ChinaVisionCamera,
+    ChinaVisionError,
+    ChinaVisionUnavailableError,
+    enumerate_gige_cameras,
+)
 
 
-def _make_camera_settings_panel(camera_id: int) -> QWidget:
-    """Placeholder panel for hardware camera controls (not yet connected)."""
-    panel = QWidget()
-    layout = QVBoxLayout(panel)
-    layout.setContentsMargins(6, 6, 6, 6)
-    layout.setSpacing(10)
+class CameraHardwarePanel(QGroupBox):
+    hardware_toggled = pyqtSignal(int, bool)
+    continuous_toggled = pyqtSignal(int, bool)
+    selection_changed = pyqtSignal(int)
+    refresh_requested = pyqtSignal()
 
-    header = QLabel(f"Camera {camera_id} — Hardware")
-    header.setObjectName("camera_title")
-    layout.addWidget(header)
+    def __init__(self, camera_id: int, parent=None):
+        super().__init__(f"Camera {camera_id} Hardware", parent)
+        self.camera_id = camera_id
 
-    sep = QFrame()
-    sep.setFrameShape(QFrame.HLine)
-    sep.setFrameShadow(QFrame.Sunken)
-    sep.setStyleSheet("color: #333333;")
-    layout.addWidget(sep)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
-    def _slider_row(label: str, lo: int, hi: int, default: int, unit: str = "") -> QWidget:
-        grp = QGroupBox(label)
-        inner = QVBoxLayout(grp)
-        inner.setContentsMargins(8, 8, 8, 8)
-        inner.setSpacing(4)
+        self.hardware_toggle = QCheckBox("Hardware")
+        self.hardware_toggle.setToolTip("Use the ChinaVision MV-34GC-GE hardware camera for this panel.")
+        layout.addWidget(self.hardware_toggle)
 
-        row = QHBoxLayout()
-        slider = QSlider(Qt.Horizontal)
-        slider.setMinimum(lo)
-        slider.setMaximum(hi)
-        slider.setValue(default)
-        slider.setEnabled(False)
-        slider.setStyleSheet("""
-            QSlider::groove:horizontal { height: 4px; background: #2a2a2a; }
-            QSlider::handle:horizontal {
-                background: #444444; width: 12px; height: 12px; margin: -4px 0;
-            }
-            QSlider::sub-page:horizontal { background: #3a3a3a; }
-        """)
+        self.continuous_toggle = QCheckBox("Continuous Mode")
+        self.continuous_toggle.setToolTip("Stream live frames continuously from the selected hardware camera.")
+        layout.addWidget(self.continuous_toggle)
 
-        spin = QSpinBox()
-        spin.setMinimum(lo)
-        spin.setMaximum(hi)
-        spin.setValue(default)
-        spin.setSuffix(f" {unit}" if unit else "")
-        spin.setEnabled(False)
-        spin.setFixedWidth(72)
-        spin.setStyleSheet(
-            "QSpinBox { background: #1a1a1a; color: #555555; border: 1px solid #2a2a2a; padding: 2px; }"
+        ip_label = QLabel("Camera IP")
+        ip_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        layout.addWidget(ip_label)
+
+        self.device_combo = QComboBox()
+        self.device_combo.setMinimumHeight(28)
+        layout.addWidget(self.device_combo)
+
+        self.refresh_btn = QPushButton("Refresh Cameras")
+        self.refresh_btn.setMinimumHeight(28)
+        layout.addWidget(self.refresh_btn)
+
+        self.host_label = QLabel("Host NIC: -")
+        self.host_label.setStyleSheet("color: #888888; font-size: 11px;")
+        self.host_label.setWordWrap(True)
+        layout.addWidget(self.host_label)
+
+        self.status_label = QLabel("Drag-and-drop mode enabled.")
+        self.status_label.setStyleSheet("color: #777777; font-size: 11px;")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+        layout.addStretch()
+
+        self.hardware_toggle.toggled.connect(self._emit_hardware_toggled)
+        self.continuous_toggle.toggled.connect(self._emit_continuous_toggled)
+        self.device_combo.currentIndexChanged.connect(self._emit_selection_changed)
+        self.refresh_btn.clicked.connect(self.refresh_requested.emit)
+
+    def set_devices(self, devices):
+        current_ip = self.selected_camera_ip()
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        for device in devices:
+            self.device_combo.addItem(device.display_name, device.camera_ip)
+        if self.device_combo.count() == 0:
+            self.device_combo.addItem("No GigE camera detected", "")
+        idx = max(0, self.device_combo.findData(current_ip))
+        self.device_combo.setCurrentIndex(idx)
+        self.device_combo.blockSignals(False)
+        self._update_host_label(devices)
+
+    def selected_camera_ip(self) -> str:
+        return self.device_combo.currentData() or ""
+
+    def is_hardware_enabled(self) -> bool:
+        return self.hardware_toggle.isChecked()
+
+    def is_continuous_enabled(self) -> bool:
+        return self.continuous_toggle.isChecked()
+
+    def set_status(self, text: str):
+        self.status_label.setText(text)
+
+    def set_hardware_checked(self, checked: bool):
+        self.hardware_toggle.blockSignals(True)
+        self.hardware_toggle.setChecked(checked)
+        self.hardware_toggle.blockSignals(False)
+
+    def _emit_hardware_toggled(self, checked: bool):
+        self.hardware_toggled.emit(self.camera_id, checked)
+
+    def _emit_continuous_toggled(self, checked: bool):
+        self.continuous_toggled.emit(self.camera_id, checked)
+
+    def _emit_selection_changed(self, _index: int):
+        self.selection_changed.emit(self.camera_id)
+
+    def _update_host_label(self, devices):
+        current_ip = self.selected_camera_ip()
+        selected = next((device for device in devices if device.camera_ip == current_ip), None)
+        host_ip = selected.host_ip if selected and selected.host_ip else "-"
+        self.host_label.setText(f"Host NIC: {host_ip}")
+
+
+class CameraSettingsTab(QWidget):
+    settings_changed = pyqtSignal(int, float, int)
+
+    def __init__(self, camera_id: int, parent=None):
+        super().__init__(parent)
+        self.camera_id = camera_id
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        title = QLabel(f"Camera {camera_id} Settings")
+        title.setObjectName("camera_title")
+        layout.addWidget(title)
+
+        self.connection_label = QLabel("Hardware camera not connected.")
+        self.connection_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        self.connection_label.setWordWrap(True)
+        layout.addWidget(self.connection_label)
+
+        self.ip_label = QLabel("Camera IP: -")
+        self.ip_label.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(self.ip_label)
+
+        self.mode_label = QLabel("Mode: Drag-and-drop")
+        self.mode_label.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(self.mode_label)
+
+        self.note_label = QLabel(
+            "This tab is enabled only when Camera {0} is using a connected hardware source.".format(camera_id)
         )
+        self.note_label.setStyleSheet("color: #777777; font-size: 11px;")
+        self.note_label.setWordWrap(True)
+        layout.addWidget(self.note_label)
 
-        slider.valueChanged.connect(spin.setValue)
-        spin.valueChanged.connect(slider.setValue)
+        exposure_group = QGroupBox("Exposure")
+        exposure_layout = QVBoxLayout(exposure_group)
+        self.exposure_slider = QSlider(Qt.Horizontal)
+        self.exposure_slider.setRange(100, 200000)
+        self.exposure_slider.setValue(30000)
+        self.exposure_spin = QSpinBox()
+        self.exposure_spin.setRange(100, 200000)
+        self.exposure_spin.setValue(30000)
+        self.exposure_spin.setSuffix(" us")
+        exposure_row = QHBoxLayout()
+        exposure_row.addWidget(self.exposure_slider)
+        exposure_row.addWidget(self.exposure_spin)
+        exposure_layout.addLayout(exposure_row)
+        layout.addWidget(exposure_group)
 
-        row.addWidget(slider)
-        row.addWidget(spin)
-        inner.addLayout(row)
-        return grp
+        gain_group = QGroupBox("Gain")
+        gain_layout = QVBoxLayout(gain_group)
+        self.gain_slider = QSlider(Qt.Horizontal)
+        self.gain_slider.setRange(1, 256)
+        self.gain_slider.setValue(64)
+        self.gain_spin = QSpinBox()
+        self.gain_spin.setRange(1, 256)
+        self.gain_spin.setValue(64)
+        gain_row = QHBoxLayout()
+        gain_row.addWidget(self.gain_slider)
+        gain_row.addWidget(self.gain_spin)
+        gain_layout.addLayout(gain_row)
+        layout.addWidget(gain_group)
 
-    layout.addWidget(_slider_row("Exposure",      1,   500,  33,  "ms"))
-    layout.addWidget(_slider_row("Gain",          0,   100,  10,  "dB"))
-    layout.addWidget(_slider_row("Brightness",    0,   255, 128      ))
-    layout.addWidget(_slider_row("Contrast",      0,   255, 128      ))
-    layout.addWidget(_slider_row("Sharpness",     0,   100,  50,  "%"))
-    layout.addWidget(_slider_row("White Balance", 2800, 7500, 5000, "K"))
+        self.value_status = QLabel("Exposure: 30000 us | Gain: 64")
+        self.value_status.setStyleSheet("color: #8f8f8f; font-size: 10px;")
+        layout.addWidget(self.value_status)
+        layout.addStretch()
 
-    layout.addStretch()
-    return panel
+        self.exposure_slider.valueChanged.connect(self.exposure_spin.setValue)
+        self.exposure_spin.valueChanged.connect(self.exposure_slider.setValue)
+        self.gain_slider.valueChanged.connect(self.gain_spin.setValue)
+        self.gain_spin.valueChanged.connect(self.gain_slider.setValue)
+
+        self.exposure_spin.valueChanged.connect(self._emit_settings_changed)
+        self.gain_spin.valueChanged.connect(self._emit_settings_changed)
+
+    def set_state(self, connected: bool, device_name: str = "", camera_ip: str = "", continuous: bool = False):
+        if connected:
+            self.connection_label.setText(f"Connected: {device_name}")
+            self.ip_label.setText(f"Camera IP: {camera_ip or '-'}")
+            mode = "Continuous hardware stream" if continuous else "Single hardware frame"
+            self.mode_label.setText(f"Mode: {mode}")
+        else:
+            self.connection_label.setText("Hardware camera not connected.")
+            self.ip_label.setText("Camera IP: -")
+            self.mode_label.setText("Mode: Drag-and-drop")
+
+    def set_values(self, exposure_us: float, gain: int):
+        exp_val = max(self.exposure_spin.minimum(), min(self.exposure_spin.maximum(), int(round(exposure_us))))
+        gain_val = max(self.gain_spin.minimum(), min(self.gain_spin.maximum(), int(gain)))
+        self.exposure_spin.blockSignals(True)
+        self.exposure_slider.blockSignals(True)
+        self.gain_spin.blockSignals(True)
+        self.gain_slider.blockSignals(True)
+        self.exposure_spin.setValue(exp_val)
+        self.exposure_slider.setValue(exp_val)
+        self.gain_spin.setValue(gain_val)
+        self.gain_slider.setValue(gain_val)
+        self.exposure_spin.blockSignals(False)
+        self.exposure_slider.blockSignals(False)
+        self.gain_spin.blockSignals(False)
+        self.gain_slider.blockSignals(False)
+        self.value_status.setText(f"Exposure: {exp_val} us | Gain: {gain_val}")
+
+    def _emit_settings_changed(self):
+        exposure_us = float(self.exposure_spin.value())
+        gain = int(self.gain_spin.value())
+        self.value_status.setText(f"Exposure: {int(exposure_us)} us | Gain: {gain}")
+        self.settings_changed.emit(self.camera_id, exposure_us, gain)
 
 
 class MainWindow(QMainWindow):
@@ -91,14 +238,32 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(4)
+        self._devices = []
+        self._active_camera_id = None
+        self._active_hardware = None
+        self._continuous_camera_id = None
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setInterval(60)
+        self._capture_timer.timeout.connect(self._poll_hardware_frame)
 
-        # ── Far-left: camera hardware settings (placeholder) ──
+        # ── Far-left: camera hardware settings ──
         cam_settings_widget = QWidget()
         cs_layout = QVBoxLayout(cam_settings_widget)
         cs_layout.setContentsMargins(0, 0, 4, 0)
         cs_layout.setSpacing(12)
-        cs_layout.addWidget(_make_camera_settings_panel(1))
-        cs_layout.addWidget(_make_camera_settings_panel(2))
+        self.hardware_panel1 = CameraHardwarePanel(1)
+        self.hardware_panel2 = CameraHardwarePanel(2)
+        cs_layout.addWidget(self.hardware_panel1)
+        cs_layout.addWidget(self.hardware_panel2)
+
+        self.cam_settings_tabs = QTabWidget()
+        self.cam_settings_tabs.setDocumentMode(True)
+        self.cam_settings_tabs.setTabPosition(QTabWidget.North)
+        self.cam_settings_tab1 = CameraSettingsTab(1)
+        self.cam_settings_tab2 = CameraSettingsTab(2)
+        self.cam_settings_tabs.addTab(self.cam_settings_tab1, "Cam Settings 1")
+        self.cam_settings_tabs.addTab(self.cam_settings_tab2, "Cam Settings 2")
+        cs_layout.addWidget(self.cam_settings_tabs)
         cs_layout.addStretch()
 
         # ── Centre: two camera panels stacked vertically, always centred ──
@@ -115,6 +280,18 @@ class MainWindow(QMainWindow):
 
         self.camera1 = CameraPanel(camera_id=1)
         self.camera2 = CameraPanel(camera_id=2)
+        self._camera_panels = {
+            1: self.camera1,
+            2: self.camera2,
+        }
+        self._hardware_panels = {
+            1: self.hardware_panel1,
+            2: self.hardware_panel2,
+        }
+        self._cam_settings_tabs = {
+            1: self.cam_settings_tab1,
+            2: self.cam_settings_tab2,
+        }
 
         for cam_id, cam in [(1, self.camera1), (2, self.camera2)]:
             container = QWidget()
@@ -160,3 +337,188 @@ class MainWindow(QMainWindow):
         splitter.setCollapsible(2, False)
 
         root.addWidget(splitter)
+
+        for panel in self._hardware_panels.values():
+            panel.hardware_toggled.connect(self._on_hardware_toggled)
+            panel.continuous_toggled.connect(self._on_continuous_toggled)
+            panel.selection_changed.connect(self._on_device_selection_changed)
+            panel.refresh_requested.connect(self.refresh_camera_devices)
+
+        for tab in self._cam_settings_tabs.values():
+            tab.settings_changed.connect(self._on_basic_settings_changed)
+
+        self.refresh_camera_devices()
+        self._update_cam_settings_tabs()
+
+    def closeEvent(self, event):
+        self._stop_active_camera()
+        super().closeEvent(event)
+
+    def refresh_camera_devices(self):
+        try:
+            self._devices = enumerate_gige_cameras()
+            if not self._devices:
+                status = "No MV-34GC-GE GigE camera detected. Drag-and-drop remains available."
+                for panel in self._hardware_panels.values():
+                    panel.set_status(status)
+            for panel in self._hardware_panels.values():
+                panel.set_devices(self._devices)
+        except ChinaVisionUnavailableError as exc:
+            self._devices = []
+            for panel in self._hardware_panels.values():
+                panel.set_devices([])
+                panel.set_status(str(exc))
+        self._update_cam_settings_tabs()
+
+    def _on_hardware_toggled(self, camera_id: int, enabled: bool):
+        if enabled:
+            other_id = 2 if camera_id == 1 else 1
+            other_panel = self._hardware_panels[other_id]
+            if other_panel.is_hardware_enabled():
+                other_panel.set_hardware_checked(False)
+                self._camera_panels[other_id].set_hardware_enabled(False)
+                other_panel.set_status("Drag-and-drop mode enabled.")
+            self._activate_hardware_camera(camera_id)
+        else:
+            self._camera_panels[camera_id].set_hardware_enabled(False)
+            self._hardware_panels[camera_id].set_status("Drag-and-drop mode enabled.")
+            if self._active_camera_id == camera_id:
+                self._stop_active_camera()
+        self._update_cam_settings_tabs()
+
+    def _on_continuous_toggled(self, camera_id: int, enabled: bool):
+        if self._active_camera_id != camera_id:
+            return
+        if enabled:
+            self._continuous_camera_id = camera_id
+            self._capture_timer.start()
+            self._hardware_panels[camera_id].set_status("Continuous hardware streaming active.")
+            self._camera_panels[camera_id].set_source_status("Hardware streaming active")
+        else:
+            self._continuous_camera_id = None
+            self._capture_timer.stop()
+            self._hardware_panels[camera_id].set_status("Hardware camera active. Continuous mode is off.")
+            self._camera_panels[camera_id].set_source_status("Hardware frame captured")
+            self._grab_single_frame()
+        self._update_cam_settings_tabs()
+
+    def _on_device_selection_changed(self, camera_id: int):
+        self._hardware_panels[camera_id]._update_host_label(self._devices)
+        if self._active_camera_id == camera_id:
+            self._activate_hardware_camera(camera_id)
+        self._update_cam_settings_tabs()
+
+    def _on_basic_settings_changed(self, camera_id: int, exposure_us: float, gain: int):
+        if self._active_camera_id != camera_id or self._active_hardware is None:
+            return
+        try:
+            self._active_hardware.set_setting("ExposureTime", exposure_us)
+            self._active_hardware.set_setting("AnalogGain", gain)
+        except ChinaVisionError as exc:
+            self._hardware_panels[camera_id].set_status(str(exc))
+
+    def _activate_hardware_camera(self, camera_id: int):
+        self._stop_active_camera()
+        device = self._selected_device(camera_id)
+        if device is None:
+            self._hardware_panels[camera_id].set_status("Select a detected MV-34GC-GE camera IP first.")
+            self._camera_panels[camera_id].set_hardware_enabled(True)
+            self._camera_panels[camera_id].set_source_status("No hardware camera selected")
+            self._update_cam_settings_tabs()
+            return
+        try:
+            self._active_hardware = ChinaVisionCamera(device)
+            self._active_hardware.open()
+        except ChinaVisionError as exc:
+            self._active_hardware = None
+            self._active_camera_id = None
+            self._hardware_panels[camera_id].set_status(str(exc))
+            self._camera_panels[camera_id].set_hardware_enabled(True)
+            self._camera_panels[camera_id].set_source_status("Hardware open failed")
+            self._update_cam_settings_tabs()
+            return
+
+        self._active_camera_id = camera_id
+        self._camera_panels[camera_id].set_hardware_enabled(True)
+        self._hardware_panels[camera_id].set_status(
+            f"Connected to {device.display_name} via {device.host_ip or 'unknown host NIC'}."
+        )
+
+        if self._hardware_panels[camera_id].is_continuous_enabled():
+            self._continuous_camera_id = camera_id
+            self._capture_timer.start()
+            self._camera_panels[camera_id].set_source_status("Hardware streaming active")
+        else:
+            self._continuous_camera_id = None
+            self._capture_timer.stop()
+            self._camera_panels[camera_id].set_source_status("Hardware frame captured")
+            self._grab_single_frame()
+        self._sync_tab_settings_from_camera(camera_id)
+        self._update_cam_settings_tabs()
+
+    def _selected_device(self, camera_id: int):
+        selected_ip = self._hardware_panels[camera_id].selected_camera_ip()
+        return next((device for device in self._devices if device.camera_ip == selected_ip), None)
+
+    def _grab_single_frame(self):
+        if self._active_hardware is None or self._active_camera_id is None:
+            return
+        try:
+            frame = self._active_hardware.read_frame()
+        except ChinaVisionError as exc:
+            self._hardware_panels[self._active_camera_id].set_status(str(exc))
+            self._camera_panels[self._active_camera_id].set_source_status("Hardware read failed")
+            return
+        if frame is not None:
+            self._camera_panels[self._active_camera_id].set_frame(frame, emit_signal=True)
+
+    def _poll_hardware_frame(self):
+        if self._continuous_camera_id is None or self._active_camera_id != self._continuous_camera_id:
+            return
+        self._grab_single_frame()
+
+    def _stop_active_camera(self):
+        self._capture_timer.stop()
+        self._continuous_camera_id = None
+        if self._active_hardware is not None:
+            self._active_hardware.close()
+            self._active_hardware = None
+        self._active_camera_id = None
+        self._update_cam_settings_tabs()
+
+    def _update_cam_settings_tabs(self):
+        for camera_id, tab in self._cam_settings_tabs.items():
+            connected = self._active_camera_id == camera_id and self._active_hardware is not None
+            self.cam_settings_tabs.setTabEnabled(camera_id - 1, connected)
+            if connected:
+                device = self._selected_device(camera_id)
+                tab.set_state(
+                    connected=True,
+                    device_name=device.display_name if device is not None else f"Camera {camera_id}",
+                    camera_ip=device.camera_ip if device is not None else "",
+                    continuous=self._continuous_camera_id == camera_id,
+                )
+            else:
+                tab.set_state(connected=False)
+
+        current_index = self.cam_settings_tabs.currentIndex()
+        if current_index < 0 or not self.cam_settings_tabs.isTabEnabled(current_index):
+            for idx in range(self.cam_settings_tabs.count()):
+                if self.cam_settings_tabs.isTabEnabled(idx):
+                    self.cam_settings_tabs.setCurrentIndex(idx)
+                    break
+
+    def _sync_tab_settings_from_camera(self, camera_id: int):
+        if self._active_camera_id != camera_id or self._active_hardware is None:
+            return
+        exposure_us = 30000.0
+        gain = 64
+        try:
+            exposure_us = float(self._active_hardware.get_setting("ExposureTime"))
+        except Exception:
+            pass
+        try:
+            gain = int(self._active_hardware.get_setting("AnalogGain"))
+        except Exception:
+            pass
+        self._cam_settings_tabs[camera_id].set_values(exposure_us, gain)

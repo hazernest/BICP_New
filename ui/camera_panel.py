@@ -37,6 +37,8 @@ class CameraPanel(QWidget):
         # Image state
         self.original_image: np.ndarray = None   # original BGR
         self._display_pixmap: QPixmap = None      # what is currently rendered
+        self._hardware_enabled = False
+        self._source_status = "Drop Image Here"
 
         # ROI state
         self.rois = [None, None]        # confirmed QRect[2]
@@ -50,6 +52,9 @@ class CameraPanel(QWidget):
     # ------------------------------------------------------------------
 
     def dragEnterEvent(self, event):
+        if self._hardware_enabled:
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             valid_exts = (".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif")
             if any(
@@ -59,6 +64,9 @@ class CameraPanel(QWidget):
                 event.acceptProposedAction()
 
     def dropEvent(self, event):
+        if self._hardware_enabled:
+            event.ignore()
+            return
         valid_exts = (".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".tif")
         for url in event.mimeData().urls():
             path = url.toLocalFile()
@@ -74,14 +82,32 @@ class CameraPanel(QWidget):
         img = cv2.imread(path)
         if img is None:
             return
-        # Keep original at PROC size — pipeline always works at 640×480
-        img = cv2.resize(img, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
-        self.original_image = img
-        self.rois = [None, None]
-        self.roi_angles = [0.0, 0.0]
-        self._display_pixmap = self._to_pixmap(img)
+        self.set_frame(img, reset_rois=True, emit_signal=True)
+
+    def set_hardware_enabled(self, enabled: bool):
+        self._hardware_enabled = enabled
+        if enabled:
+            self._source_status = "Waiting for hardware frame"
+        elif self.original_image is None:
+            self._source_status = "Drop Image Here"
         self.update()
-        self.image_loaded.emit(self.camera_id)
+
+    def set_source_status(self, text: str):
+        self._source_status = text
+        self.update()
+
+    def set_frame(self, frame_bgr: np.ndarray, reset_rois: bool = False, emit_signal: bool = False):
+        if frame_bgr is None:
+            return
+        frame_bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
+        self.original_image = frame_bgr
+        if reset_rois:
+            self.rois = [None, None]
+            self.roi_angles = [0.0, 0.0]
+        self._display_pixmap = self._to_pixmap(frame_bgr)
+        self.update()
+        if emit_signal:
+            self.image_loaded.emit(self.camera_id)
 
     def set_overlay(self, overlay_bgr: np.ndarray):
         """Replace displayed image with a pipeline result overlay."""
@@ -189,7 +215,7 @@ class CameraPanel(QWidget):
             painter.drawText(
                 self.rect(),
                 Qt.AlignCenter,
-                    f"Camera {self.camera_id}\n\nDrop Image Here\n(640 x 480 processed)",
+                    f"Camera {self.camera_id}\n\n{self._source_status}\n(640 x 480 processed)",
             )
 
         # Draw confirmed ROIs (stored in PROC space → scale up to DISPLAY)
