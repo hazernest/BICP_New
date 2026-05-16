@@ -378,7 +378,7 @@ class VisionPipeline:
         return overlay
 
     # ──────────────────────────────────────────────────────────────────
-    # Inspect mode
+    # Inspect mode — Classical
     # ──────────────────────────────────────────────────────────────────
 
     def inspect(
@@ -535,6 +535,201 @@ class VisionPipeline:
 
         status = "  |  ".join(report) if report else "No active ROIs."
         return overlay, status, abs_rois
+
+    # ──────────────────────────────────────────────────────────────────
+    # Inspect mode — Anomaly Detection (AD)
+    # ──────────────────────────────────────────────────────────────────
+
+    def inspect_ad(
+        self,
+        img: np.ndarray,
+        rois: list,
+    ) -> Tuple[Optional[np.ndarray], str, list]:
+        """Anomaly Detection inspection — placeholder for a future model.
+
+        Currently draws a 'Not Implemented' banner over each active ROI and
+        returns a neutral status. Replace the body of this method with the
+        actual autoencoder / statistical AD logic when available.
+
+        Returns
+        -------
+        (overlay, status_str, abs_rois)  — same contract as inspect().
+        """
+        if img is None or img.size == 0:
+            return None, "No image loaded.", [None, None]
+
+        overlay = img.copy()
+        abs_rois: list = [None, None]
+
+        for idx, r in enumerate(rois):
+            if r is None:
+                continue
+            cx = r.x() + r.width() / 2.0
+            cy = r.y() + r.height() / 2.0
+            abs_rois[idx] = (cx, cy, float(r.width()), float(r.height()), 0.0)
+
+            x1, y1 = r.x(), r.y()
+            x2, y2 = x1 + r.width(), y1 + r.height()
+
+            # Orange dashed border
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 140, 255), 2)
+
+            # Semi-transparent orange fill
+            roi_area = overlay[y1:y2, x1:x2]
+            tint = np.zeros_like(roi_area)
+            tint[:] = (0, 100, 200)
+            cv2.addWeighted(tint, 0.25, roi_area, 0.75, 0, dst=roi_area)
+
+            # Banner text
+            lines = ["AD Method", "Not Implemented"]
+            for li, line in enumerate(lines):
+                _put(overlay, line,
+                     (x1 + 4, y1 + 16 + li * 14),
+                     (0, 180, 255), scale=0.42, thickness=1)
+
+        return overlay, "AD: Not implemented — model not yet loaded.", abs_rois
+
+    # ──────────────────────────────────────────────────────────────────
+    # Inspect mode — SIAD (Single-Image Anomaly Detection)
+    # ──────────────────────────────────────────────────────────────────
+
+    def inspect_siad(
+        self,
+        img: np.ndarray,
+        rois: list,
+        engine=None,
+        threshold: float = 0.5,
+    ) -> Tuple[Optional[np.ndarray], str, list]:
+        """EfficientAD student-teacher anomaly detection on each active ROI.
+
+        Parameters
+        ----------
+        engine    : EfficientADEngine instance owned by SIADTab.
+                    When None or not yet trained a placeholder overlay is shown.
+        threshold : normalised anomaly score cutoff [0, 1].
+        """
+        if img is None or img.size == 0:
+            return None, "No image loaded.", [None, None]
+
+        overlay  = img.copy()
+        abs_rois: list = [None, None]
+        verdicts: list = []
+
+        for idx, r in enumerate(rois):
+            if r is None:
+                continue
+
+            cx = r.x() + r.width()  / 2.0
+            cy = r.y() + r.height() / 2.0
+            abs_rois[idx] = (cx, cy, float(r.width()), float(r.height()), 0.0)
+
+            x1, y1 = r.x(), r.y()
+            x2, y2 = x1 + r.width(), y1 + r.height()
+
+            # ── engine not ready → placeholder ────────────────────
+            if engine is None or not engine.trained:
+                cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 160, 255), 2)
+                roi_area = overlay[y1:y2, x1:x2]
+                tint = np.zeros_like(roi_area)
+                tint[:] = (0, 100, 180)
+                cv2.addWeighted(tint, 0.25, roi_area, 0.75, 0, dst=roi_area)
+                _put(overlay, "EfficientAD",
+                     (x1 + 4, y1 + 16), (0, 200, 255), scale=0.42)
+                _put(overlay, "Not trained — add images & train",
+                     (x1 + 4, y1 + 30), (0, 180, 255), scale=0.36)
+                verdicts.append(None)
+                continue
+
+            # ── run inference ──────────────────────────────────────
+            crop = img[y1:y2, x1:x2]
+            if crop.size == 0:
+                verdicts.append(None)
+                continue
+
+            try:
+                amap, score, is_fail = engine.predict(crop, threshold=threshold)
+            except Exception as exc:
+                _put(overlay, f"AD err: {exc}",
+                     (x1 + 4, y1 + 16), (0, 0, 220), scale=0.36)
+                verdicts.append(None)
+                continue
+
+            # ── heatmap overlay ────────────────────────────────────
+            heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
+            heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
+            roi_area = overlay[y1:y2, x1:x2]
+            cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+
+            border = _COL_FAIL if is_fail else _COL_PASS
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)
+            verdict_str = "FAIL" if is_fail else "PASS"
+            _put(overlay, f"EfficientAD  {verdict_str}",
+                 (x1 + 4, y1 + 16), border, scale=0.40)
+            _put(overlay, f"score {score:.3f}  thr {threshold:.2f}",
+                 (x1 + 4, y1 + 30), (200, 200, 200), scale=0.36)
+            verdicts.append(is_fail)
+
+        # ── overall status ─────────────────────────────────────────
+        active = [v for v in verdicts if v is not None]
+        if not active:
+            status = "EfficientAD: model not trained — add good images and train."
+        elif any(active):
+            status = "EfficientAD: FAIL — anomaly detected."
+        else:
+            status = "EfficientAD: PASS — no anomaly detected."
+
+        return overlay, status, abs_rois
+
+    # ──────────────────────────────────────────────────────────────────
+    # Inspect mode — MIAD (Multiple-Image Anomaly Detection)
+    # ──────────────────────────────────────────────────────────────────
+
+    def inspect_miad(
+        self,
+        img: np.ndarray,
+        rois: list,
+        ref_images: list = None,
+        threshold: float = 0.5,
+    ) -> Tuple[Optional[np.ndarray], str, list]:
+        """Multiple-Image / Multi-View Anomaly Detection — placeholder.
+
+        Replace this body with a real memory-bank or multi-view model
+        (e.g. PatchCore memory bank, MVTec-AD multi-view pipeline).
+
+        Parameters
+        ----------
+        ref_images : list of BGR np.ndarray — good reference images collected
+                     via the MIAD tab's reference bank.
+        threshold  : float in [0, 1] — anomaly score cutoff (from UI slider).
+        """
+        if img is None or img.size == 0:
+            return None, "No image loaded.", [None, None]
+
+        overlay = img.copy()
+        abs_rois: list = [None, None]
+        n_refs = len(ref_images) if ref_images else 0
+
+        for idx, r in enumerate(rois):
+            if r is None:
+                continue
+            cx = r.x() + r.width() / 2.0
+            cy = r.y() + r.height() / 2.0
+            abs_rois[idx] = (cx, cy, float(r.width()), float(r.height()), 0.0)
+            x1, y1, x2, y2 = r.x(), r.y(), r.x() + r.width(), r.y() + r.height()
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), (200, 100, 0), 2)
+            roi_area = overlay[y1:y2, x1:x2]
+            tint = np.zeros_like(roi_area)
+            tint[:] = (160, 80, 0)
+            cv2.addWeighted(tint, 0.2, roi_area, 0.8, 0, dst=roi_area)
+            _put(overlay, "MIAD", (x1 + 4, y1 + 16), (200, 140, 0), scale=0.42)
+            _put(overlay, "Not Implemented", (x1 + 4, y1 + 30),
+                 (200, 140, 0), scale=0.42)
+            _put(overlay, f"refs: {n_refs}", (x1 + 4, y1 + 44),
+                 (200, 140, 0), scale=0.38)
+
+        msg = (f"MIAD: Not implemented — {n_refs} reference image(s) in bank."
+               if n_refs else "MIAD: Not implemented — no reference images loaded.")
+        return overlay, msg, abs_rois
 
     # ──────────────────────────────────────────────────────────────────
     # Preview helpers (for UI configuration panels)

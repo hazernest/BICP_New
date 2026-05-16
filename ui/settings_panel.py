@@ -5,11 +5,18 @@ from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
     QPushButton, QLabel, QGroupBox, QScrollArea, QSlider, QCheckBox, QFrame,
     QListWidget, QListWidgetItem, QInputDialog, QMessageBox, QSizePolicy,
+    QRadioButton, QButtonGroup, QProgressBar, QFileDialog,
 )
-from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint
+from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread
 from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor
 
 from vision.pipeline import VisionPipeline
+try:
+    from vision.ad_engine import EfficientADEngine as _EfficientADEngine
+    _AD_ENGINE_OK = True
+except (ImportError, RuntimeError):
+    _EfficientADEngine = None  # type: ignore[assignment,misc]
+    _AD_ENGINE_OK = False
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1137,6 +1144,9 @@ class InspectionTab(QWidget):
             self.status_label.setText(f"Inspection error: {exc}")
 
     def _run_inspect(self, silent: bool = False):
+        if self._rb_ad.isChecked():
+            self._run_inspect_ad()
+            return
         img = self.camera_panel.original_image
         if img is None:
             if not silent:
@@ -1212,6 +1222,35 @@ class InspectionTab(QWidget):
         for tab in self._roi_tabs:
             tab.refresh_transform()
 
+    def _run_inspect_ad(self):
+        """Run Anomaly Detection inspection."""
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText(
+                "No image loaded — drop a 640×480 image onto the camera view first."
+            )
+            return
+        self.status_label.setText("Running AD Inspection…")
+        t0 = time.perf_counter()
+        result_img, report, abs_rois = self.pipeline.inspect_ad(
+            img, self.camera_panel.rois
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if result_img is not None:
+            _draw_inspection_time(result_img, elapsed_ms)
+            self.camera_panel.set_overlay(result_img)
+        for i, roi_def in enumerate(abs_rois):
+            if roi_def is not None:
+                cx, cy, w, h, ang = roi_def
+                self.camera_panel.rois[i] = QRect(
+                    int(cx - w / 2), int(cy - h / 2), int(w), int(h))
+                self.camera_panel.roi_angles[i] = ang
+            else:
+                self.camera_panel.rois[i] = None
+                self.camera_panel.roi_angles[i] = 0.0
+        self.camera_panel.update()
+        self.status_label.setText(report or "AD Inspection complete.")
+
     def on_reset(self):
         self.camera_panel.reset_overlay()
         self.mode_changed.emit("none")
@@ -1219,6 +1258,467 @@ class InspectionTab(QWidget):
         self._template_transform_label.setText("—")
         for lbl in self._roi_transform_labels:
             lbl.setText("—")
+# ──────────────────────────────────────────────────────────────────────
+# AD sub-tabs — background training worker
+# ──────────────────────────────────────────────────────────────────────
+
+class _TrainWorker(QThread):
+    """Run EfficientADEngine.train() off the UI thread."""
+    progress = pyqtSignal(int, int)    # (epoch_done, total)
+    finished = pyqtSignal(bool, str)   # (success, message)
+
+    def __init__(self, engine, crops, n_epochs, parent=None):
+        super().__init__(parent)
+        self._engine   = engine
+        self._crops    = crops
+        self._n_epochs = n_epochs
+
+    def run(self):
+        try:
+            self._engine.clear_crops()
+            for c in self._crops:
+                self._engine.add_crop(c)
+            self._engine.train(
+                n_epochs=self._n_epochs,
+                progress_cb=lambda e, t: self.progress.emit(e, t),
+            )
+            self.finished.emit(
+                True,
+                f"Trained: {len(self._crops)} crops × "
+                f"{self._n_epochs} epochs "
+                f"[{self._engine.device_name}]",
+            )
+        except Exception as exc:
+            self.finished.emit(False, f"Training error: {exc}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+
+class SIADTab(QWidget):
+    """EfficientAD student-teacher anomaly detection tab (AD sub-tab)."""
+
+    _SS_OK  = "color: #44bb44; font-size: 10px; padding: 2px;"
+    _SS_BAD = "color: #884444; font-size: 10px; padding: 2px;"
+    _SS_MID = "color: #bbaa44; font-size: 10px; padding: 2px;"
+
+    def __init__(self, camera_panel, camera_id: int,
+                 pipeline: VisionPipeline, parent=None):
+        super().__init__(parent)
+        self.camera_panel = camera_panel
+        self.camera_id    = camera_id
+        self.pipeline     = pipeline
+        self._samples: list = []          # BGR ndarray crops for training
+        self._worker = None               # _TrainWorker | None
+
+        # Create engine if torch is available
+        if _AD_ENGINE_OK:
+            try:
+                self._engine = _EfficientADEngine()
+            except RuntimeError:
+                self._engine = None
+        else:
+            self._engine = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # ── Header ──
+        hdr = QLabel("\u26a1 EfficientAD \u2014 Student-Teacher Anomaly Detection")
+        hdr.setStyleSheet("font-size: 12px; font-weight: bold; color: #dddddd;")
+        layout.addWidget(hdr)
+
+        desc = QLabel(
+            "A frozen pretrained ResNet-18 acts as the teacher. "
+            "A small student CNN is trained to mimic it on your good images. "
+            "High student\u2013teacher disagreement at inference \u2192 anomaly."
+        )
+        desc.setStyleSheet("color: #888888; font-size: 10px;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        if self._engine is None:
+            warn = QLabel(
+                "\u26a0  torch / torchvision not installed.\n"
+                "Run:  pip install torch torchvision"
+            )
+            warn.setStyleSheet("color: #cc6622; font-size: 10px; padding: 4px;")
+            warn.setWordWrap(True)
+            layout.addWidget(warn)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #333333;")
+        layout.addWidget(sep)
+
+        # ── Reference image bank ──
+        min_n = _EfficientADEngine.MIN_IMAGES if _AD_ENGINE_OK else 5
+        ref_grp = QGroupBox("Good-Image Reference Bank")
+        rg = QVBoxLayout(ref_grp)
+        rg.setContentsMargins(8, 8, 8, 8); rg.setSpacing(5)
+        ref_hint = QLabel(
+            "Add defect-free images (or ROI crops) here.\n"
+            f"Minimum {min_n} images required before training."
+        )
+        ref_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        ref_hint.setWordWrap(True)
+        rg.addWidget(ref_hint)
+        self._sample_count_lbl = QLabel("Good images: 0")
+        self._sample_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        rg.addWidget(self._sample_count_lbl)
+        add_btn = QPushButton("Add Current Frame / ROI Crops")
+        add_btn.setMinimumHeight(28)
+        add_btn.clicked.connect(self._on_add_sample)
+        add_btn.setEnabled(self._engine is not None)
+        rg.addWidget(add_btn)
+        clr_btn = QPushButton("Clear Reference Bank")
+        clr_btn.setMinimumHeight(28)
+        clr_btn.clicked.connect(self._on_clear_samples)
+        clr_btn.setEnabled(self._engine is not None)
+        rg.addWidget(clr_btn)
+        layout.addWidget(ref_grp)
+
+        # ── Training ──
+        train_grp = QGroupBox("Training")
+        tng = QVBoxLayout(train_grp)
+        tng.setContentsMargins(8, 8, 8, 8); tng.setSpacing(5)
+        self._sl_epochs = LabeledSlider("Epochs", 10, 200, 50)
+        self._sl_epochs.setToolTip(
+            "Number of training epochs (more \u2192 better fit, slower).")
+        tng.addWidget(self._sl_epochs)
+        self._train_btn = QPushButton("\u25b6  Train EfficientAD")
+        self._train_btn.setMinimumHeight(32)
+        self._train_btn.clicked.connect(self._on_train)
+        self._train_btn.setEnabled(False)
+        tng.addWidget(self._train_btn)
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setVisible(False)
+        self._progress.setFixedHeight(14)
+        tng.addWidget(self._progress)
+        self._train_status = QLabel("Status: not trained")
+        self._train_status.setStyleSheet(self._SS_BAD)
+        self._train_status.setWordWrap(True)
+        tng.addWidget(self._train_status)
+        layout.addWidget(train_grp)
+
+        # ── Model persistence ──
+        persist_grp = QGroupBox("Model File")
+        pg = QHBoxLayout(persist_grp)
+        pg.setContentsMargins(8, 8, 8, 8); pg.setSpacing(6)
+        save_btn = QPushButton("Save .pt")
+        save_btn.setMinimumHeight(28)
+        save_btn.clicked.connect(self._on_save)
+        load_btn = QPushButton("Load .pt")
+        load_btn.setMinimumHeight(28)
+        load_btn.clicked.connect(self._on_load)
+        pg.addWidget(save_btn); pg.addWidget(load_btn)
+        layout.addWidget(persist_grp)
+
+        # ── Inference ──
+        infer_grp = QGroupBox("Inspection")
+        ig = QVBoxLayout(infer_grp)
+        ig.setContentsMargins(8, 8, 8, 8); ig.setSpacing(5)
+        self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
+        self.sl_threshold.setToolTip(
+            "Anomaly score above this value is FAIL (0\u2013100 maps to 0.00\u20131.00).")
+        ig.addWidget(self.sl_threshold)
+        self.run_btn = QPushButton("\ud83d\udd0d  Run EfficientAD Inspection")
+        self.run_btn.setObjectName("inspect_btn")
+        self.run_btn.setMinimumHeight(34)
+        self.run_btn.clicked.connect(self._on_run)
+        self.run_btn.setEnabled(False)
+        ig.addWidget(self.run_btn)
+        layout.addWidget(infer_grp)
+
+        self.status_label = QLabel("Ready.")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        layout.addWidget(self.status_label)
+
+        layout.addStretch()
+
+    # ── helpers ──
+
+    def _refresh_ui(self):
+        """Sync button states and labels with current engine state."""
+        if self._engine is None:
+            return
+        n = len(self._samples)
+        min_n = self._engine.MIN_IMAGES
+        self._sample_count_lbl.setText(f"Good images: {n}")
+        can_train = (n >= min_n) and (self._worker is None)
+        self._train_btn.setEnabled(can_train)
+        if not can_train and n < min_n:
+            self._train_btn.setToolTip(f"Need \u2265 {min_n} images (have {n}).")
+        if self._engine.trained:
+            self._train_status.setText(
+                f"Trained: {self._engine.n_crops_trained} crops \u00d7 "
+                f"{self._engine.n_epochs_done} epochs  "
+                f"[{self._engine.device_name}]"
+            )
+            self._train_status.setStyleSheet(self._SS_OK)
+            self.run_btn.setEnabled(True)
+        else:
+            self._train_status.setText("Status: not trained")
+            self._train_status.setStyleSheet(self._SS_BAD)
+            self.run_btn.setEnabled(False)
+
+    # ── slots ──
+
+    def _on_add_sample(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText("No image loaded.")
+            return
+        rois = self.camera_panel.rois
+        added = 0
+        for r in rois:
+            if r is None:
+                continue
+            crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+            if crop.size > 0:
+                self._samples.append(crop.copy())
+                added += 1
+        if added == 0:
+            # No ROIs defined — use the full frame
+            self._samples.append(img.copy())
+            added = 1
+        self._refresh_ui()
+        self.status_label.setText(
+            f"Added {added} crop(s). Bank total: {len(self._samples)}.")
+
+    def _on_clear_samples(self):
+        self._samples.clear()
+        if self._engine is not None:
+            self._engine.clear_crops()
+        self._refresh_ui()
+        self.status_label.setText("Reference bank cleared.")
+
+    def _on_train(self):
+        if self._engine is None or self._worker is not None:
+            return
+        n_epochs = self._sl_epochs.value()
+        self._train_btn.setEnabled(False)
+        self._progress.setValue(0)
+        self._progress.setVisible(True)
+        self._train_status.setText("Training\u2026")
+        self._train_status.setStyleSheet(self._SS_MID)
+        self._worker = _TrainWorker(
+            self._engine, list(self._samples), n_epochs, parent=self
+        )
+        self._worker.progress.connect(self._on_train_progress)
+        self._worker.finished.connect(self._on_train_finished)
+        self._worker.start()
+
+    def _on_train_progress(self, done: int, total: int):
+        self._progress.setValue(int(done * 100 / total))
+        self._train_status.setText(f"Training\u2026 epoch {done}/{total}")
+
+    def _on_train_finished(self, success: bool, msg: str):
+        self._progress.setVisible(False)
+        self._worker = None
+        self.status_label.setText(msg)
+        if success:
+            self._train_status.setText(msg)
+            self._train_status.setStyleSheet(self._SS_OK)
+        else:
+            self._train_status.setText(f"Failed: {msg}")
+            self._train_status.setStyleSheet(self._SS_BAD)
+        self._refresh_ui()
+
+    def _on_save(self):
+        if self._engine is None or not self._engine.trained:
+            self.status_label.setText("Nothing to save \u2014 train first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save EfficientAD Model", "efficientad_model.pt",
+            "PyTorch checkpoint (*.pt)"
+        )
+        if not path:
+            return
+        try:
+            self._engine.save(path)
+            self.status_label.setText(f"Model saved: {path}")
+        except Exception as exc:
+            self.status_label.setText(f"Save error: {exc}")
+
+    def _on_load(self):
+        if self._engine is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load EfficientAD Model", "",
+            "PyTorch checkpoint (*.pt)"
+        )
+        if not path:
+            return
+        try:
+            self._engine.load(path)
+            self._refresh_ui()
+            self.status_label.setText(f"Model loaded: {path}")
+        except Exception as exc:
+            self.status_label.setText(f"Load error: {exc}")
+
+    def _on_run(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText(
+                "No image loaded \u2014 drop an image onto the camera view first.")
+            return
+        self.status_label.setText("Running EfficientAD\u2026")
+        t0 = time.perf_counter()
+        result_img, report, abs_rois = self.pipeline.inspect_siad(
+            img, self.camera_panel.rois,
+            engine=self._engine,
+            threshold=self.sl_threshold.value() / 100.0,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if result_img is not None:
+            _draw_inspection_time(result_img, elapsed_ms)
+            self.camera_panel.set_overlay(result_img)
+        self.status_label.setText(report or "EfficientAD complete.")
+
+
+class MIADTab(QWidget):
+    """Multiple-Image / Multi-View Anomaly Detection (MIAD) configuration & run tab.
+
+    Placeholder — wire up a real model in pipeline.inspect_miad() when ready.
+    """
+
+    def __init__(self, camera_panel, camera_id: int,
+                 pipeline: VisionPipeline, parent=None):
+        super().__init__(parent)
+        self.camera_panel = camera_panel
+        self.camera_id    = camera_id
+        self.pipeline     = pipeline
+        self._ref_images: list = []   # list of np.ndarray — reference set
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # ── Header ──
+        hdr = QLabel("Multiple-Image Anomaly Detection (MIAD)")
+        hdr.setStyleSheet("font-size: 12px; font-weight: bold; color: #dddddd;")
+        layout.addWidget(hdr)
+
+        desc = QLabel(
+            "Builds a reference distribution from multiple good images before "
+            "flagging anomalies.\n"
+            "Typical backends: PatchCore memory bank · MVTec-AD multi-view."
+        )
+        desc.setStyleSheet("color: #888888; font-size: 10px;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #333333;")
+        layout.addWidget(sep)
+
+        # ── Reference image bank ──
+        ref_group = QGroupBox("Reference Image Bank")
+        rg = QVBoxLayout(ref_group)
+        rg.setContentsMargins(8, 8, 8, 8)
+        rg.setSpacing(6)
+        ref_hint = QLabel(
+            "Add good (defect-free) images to build the reference distribution.\n"
+            "Then train / update the model memory bank."
+        )
+        ref_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        ref_hint.setWordWrap(True)
+        rg.addWidget(ref_hint)
+        self._ref_count_label = QLabel("Reference images: 0")
+        self._ref_count_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        rg.addWidget(self._ref_count_label)
+        add_ref_btn = QPushButton("Add Current Image to Reference Bank")
+        add_ref_btn.setMinimumHeight(28)
+        add_ref_btn.clicked.connect(self._on_add_ref)
+        rg.addWidget(add_ref_btn)
+        clear_ref_btn = QPushButton("Clear Reference Bank")
+        clear_ref_btn.setMinimumHeight(28)
+        clear_ref_btn.clicked.connect(self._on_clear_ref)
+        rg.addWidget(clear_ref_btn)
+        layout.addWidget(ref_group)
+
+        # ── Model ──
+        model_group = QGroupBox("Model")
+        mg = QVBoxLayout(model_group)
+        mg.setContentsMargins(8, 8, 8, 8)
+        mg.setSpacing(6)
+        model_hint = QLabel(
+            "Load a trained MIAD model, or build a memory bank from the "
+            "reference images above."
+        )
+        model_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        model_hint.setWordWrap(True)
+        mg.addWidget(model_hint)
+        self._model_status = QLabel("Model: not loaded")
+        self._model_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+        mg.addWidget(self._model_status)
+        layout.addWidget(model_group)
+
+        # ── Threshold ──
+        thresh_group = QGroupBox("Anomaly Score Threshold")
+        tg = QVBoxLayout(thresh_group)
+        tg.setContentsMargins(8, 8, 8, 8)
+        tg.setSpacing(4)
+        self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
+        self.sl_threshold.setToolTip(
+            "Pixels with anomaly score above this threshold are flagged.")
+        tg.addWidget(self.sl_threshold)
+        layout.addWidget(thresh_group)
+
+        # ── Run button ──
+        self.run_btn = QPushButton("Run MIAD Inspection")
+        self.run_btn.setObjectName("inspect_btn")
+        self.run_btn.setMinimumHeight(34)
+        self.run_btn.clicked.connect(self._on_run)
+        layout.addWidget(self.run_btn)
+
+        self.status_label = QLabel("Ready.")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        layout.addWidget(self.status_label)
+
+        layout.addStretch()
+
+    def _on_add_ref(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText("No image loaded.")
+            return
+        self._ref_images.append(img.copy())
+        self._ref_count_label.setText(
+            f"Reference images: {len(self._ref_images)}")
+        self.status_label.setText(
+            f"Added image #{len(self._ref_images)} to reference bank.")
+
+    def _on_clear_ref(self):
+        self._ref_images.clear()
+        self._ref_count_label.setText("Reference images: 0")
+        self.status_label.setText("Reference bank cleared.")
+
+    def _on_run(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText(
+                "No image loaded — drop an image onto the camera view first.")
+            return
+        self.status_label.setText("Running MIAD\u2026")
+        t0 = time.perf_counter()
+        result_img, report, abs_rois = self.pipeline.inspect_miad(
+            img, self.camera_panel.rois,
+            ref_images=self._ref_images,
+            threshold=self.sl_threshold.value() / 100.0,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if result_img is not None:
+            _draw_inspection_time(result_img, elapsed_ms)
+            self.camera_panel.set_overlay(result_img)
+        self.status_label.setText(report or "MIAD complete.")
+
+
 # ──────────────────────────────────────────────────────────────────────
 
 class CameraTab(QWidget):
@@ -1263,6 +1763,10 @@ class CameraTab(QWidget):
         sub_tabs.addTab(_wrap(roi1), "ROI 1")
         sub_tabs.addTab(_wrap(roi2), "ROI 2")
         sub_tabs.addTab(_wrap(self.criteria), "Criteria")
+        sub_tabs.addTab(
+            _wrap(SIADTab(camera_panel, camera_id, self.pipeline)), "AD")
+        sub_tabs.addTab(
+            _wrap(MIADTab(camera_panel, camera_id, self.pipeline)), "AD1")
 
         self.learn_tab.mode_changed.connect(self._on_learn_mode_changed)
         self.inspection_tab.mode_changed.connect(self._on_inspect_mode_changed)
