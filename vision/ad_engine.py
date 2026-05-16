@@ -26,14 +26,15 @@ import numpy as np
 
 # ── optional torch import ─────────────────────────────────────────────
 _TORCH_OK = False
+_TORCH_IMPORT_ERROR: Optional[BaseException] = None
 try:
     import torch
     import torch.nn as nn
     import torch.optim as optim
     from torchvision import models as _tv_models
     _TORCH_OK = True
-except ImportError:
-    pass
+except (ImportError, OSError) as exc:
+    _TORCH_IMPORT_ERROR = exc
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -107,6 +108,13 @@ def torch_available() -> bool:
     return _TORCH_OK
 
 
+def torch_import_error() -> Optional[str]:
+    """Return the torch/torchvision import failure message if any."""
+    if _TORCH_IMPORT_ERROR is None:
+        return None
+    return str(_TORCH_IMPORT_ERROR)
+
+
 class EfficientADEngine:
     """Lightweight EfficientAD-style student-teacher anomaly detector.
 
@@ -138,9 +146,15 @@ class EfficientADEngine:
 
     def __init__(self) -> None:
         if not _TORCH_OK:
+            detail = torch_import_error()
+            if detail:
+                detail = f"\nDetails: {detail}"
+            else:
+                detail = ""
             raise RuntimeError(
                 "torch / torchvision not installed.\n"
                 "Run:  pip install torch torchvision"
+                f"{detail}"
             )
         self._device = torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
@@ -278,14 +292,14 @@ class EfficientADEngine:
         Parameters
         ----------
         crop_bgr  : BGR ndarray (any size)
-        threshold : normalised score cutoff in [0, 1]; above → FAIL
+        threshold : normalised score cutoff in [0, 1]; below → FAIL
 
         Returns
         -------
         anomaly_map : uint8 ndarray same (h, w) as crop_bgr
                       (0 = normal, 255 = maximally anomalous)
         score       : float in [0, 1] — mean normalised anomaly score
-        is_anomaly  : True when score > threshold
+        is_anomaly  : True when score < threshold
         """
         if not self._trained:
             raise RuntimeError("Engine not trained — call train() first.")
@@ -308,7 +322,7 @@ class EfficientADEngine:
             interpolation=cv2.INTER_LINEAR,
         )
         amap_u8 = np.clip(amap_f * 255, 0, 255).astype(np.uint8)
-        return amap_u8, score, bool(score > threshold)
+        return amap_u8, score, bool(score < threshold)
 
     # ── persistence ──────────────────────────────────────────────────
 

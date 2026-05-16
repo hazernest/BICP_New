@@ -39,8 +39,9 @@ class CameraHardwarePanel(QGroupBox):
         self.hardware_toggle.setToolTip("Use the ChinaVision MV-34GC-GE hardware camera for this panel.")
         layout.addWidget(self.hardware_toggle)
 
-        self.continuous_toggle = QCheckBox("Continuous Mode")
-        self.continuous_toggle.setToolTip("Stream live frames continuously from the selected hardware camera.")
+        self.continuous_toggle = QCheckBox("Continuous Capture (External Trigger)")
+        self.continuous_toggle.setToolTip("Required mode: continuously poll camera so externally triggered frames are received immediately.")
+        self.continuous_toggle.setChecked(True)
         layout.addWidget(self.continuous_toggle)
 
         ip_label = QLabel("Camera IP")
@@ -415,6 +416,8 @@ class MainWindow(QMainWindow):
 
     def _on_hardware_toggled(self, camera_id: int, enabled: bool):
         if enabled:
+            # External trigger workflow requires continuous polling while hardware is enabled.
+            self._hardware_panels[camera_id].continuous_toggle.setChecked(True)
             other_id = 2 if camera_id == 1 else 1
             other_panel = self._hardware_panels[other_id]
             if other_panel.is_hardware_enabled():
@@ -434,17 +437,17 @@ class MainWindow(QMainWindow):
     def _on_continuous_toggled(self, camera_id: int, enabled: bool):
         if self._active_camera_id != camera_id:
             return
-        if enabled:
-            self._continuous_camera_id = camera_id
-            self._capture_timer.start()
-            self._hardware_panels[camera_id].set_status("Continuous hardware streaming active.")
-            self._camera_panels[camera_id].set_source_status("Hardware streaming active")
-        else:
-            self._continuous_camera_id = None
-            self._capture_timer.stop()
-            self._hardware_panels[camera_id].set_status("Hardware camera active. Continuous mode is off.")
-            self._camera_panels[camera_id].set_source_status("Hardware frame captured")
-            self._grab_single_frame()
+        if not enabled:
+            # Keep continuous capture always enabled for external-trigger cameras.
+            panel = self._hardware_panels[camera_id]
+            panel.continuous_toggle.blockSignals(True)
+            panel.continuous_toggle.setChecked(True)
+            panel.continuous_toggle.blockSignals(False)
+
+        self._continuous_camera_id = camera_id
+        self._capture_timer.start()
+        self._hardware_panels[camera_id].set_status("Continuous hardware streaming active (external trigger mode).")
+        self._camera_panels[camera_id].set_source_status("Hardware streaming active")
         self._update_cam_settings_tabs()
 
     def _on_device_selection_changed(self, camera_id: int):
@@ -489,15 +492,9 @@ class MainWindow(QMainWindow):
             f"Connected to {device.display_name} via {device.host_ip or 'unknown host NIC'}."
         )
 
-        if self._hardware_panels[camera_id].is_continuous_enabled():
-            self._continuous_camera_id = camera_id
-            self._capture_timer.start()
-            self._camera_panels[camera_id].set_source_status("Hardware streaming active")
-        else:
-            self._continuous_camera_id = None
-            self._capture_timer.stop()
-            self._camera_panels[camera_id].set_source_status("Hardware frame captured")
-            self._grab_single_frame()
+        self._continuous_camera_id = camera_id
+        self._capture_timer.start()
+        self._camera_panels[camera_id].set_source_status("Hardware streaming active")
         self._sync_tab_settings_from_camera(camera_id)
         self._update_cam_settings_tabs()
 
@@ -549,9 +546,6 @@ class MainWindow(QMainWindow):
         if self._recording_writers[camera_id] is not None:
             panel.set_recording(True)
             return
-
-        if not panel.is_continuous_enabled():
-            panel.continuous_toggle.setChecked(True)
 
         frame = self._camera_panels[camera_id].original_image
         if frame is None:

@@ -1,22 +1,32 @@
 import time
+from datetime import date
+from pathlib import Path
 import cv2
 import numpy as np
+
+from vision.pipeline import VisionPipeline
+_AD_ENGINE_ERR = None
+try:
+    from vision.ad_engine import (
+        EfficientADEngine as _EfficientADEngine,
+        torch_available as _ad_torch_available,
+        torch_import_error as _ad_torch_import_error,
+    )
+    _AD_ENGINE_OK = bool(_ad_torch_available())
+    _AD_ENGINE_ERR = _ad_torch_import_error()
+except (ImportError, RuntimeError, OSError) as exc:
+    _EfficientADEngine = None  # type: ignore[assignment,misc]
+    _AD_ENGINE_OK = False
+    _AD_ENGINE_ERR = str(exc)
+
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
     QPushButton, QLabel, QGroupBox, QScrollArea, QSlider, QCheckBox, QFrame,
     QListWidget, QListWidgetItem, QInputDialog, QMessageBox, QSizePolicy,
-    QRadioButton, QButtonGroup, QProgressBar, QFileDialog,
+    QRadioButton, QButtonGroup, QProgressBar, QFileDialog, QComboBox,
 )
-from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread
-from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor
-
-from vision.pipeline import VisionPipeline
-try:
-    from vision.ad_engine import EfficientADEngine as _EfficientADEngine
-    _AD_ENGINE_OK = True
-except (ImportError, RuntimeError):
-    _EfficientADEngine = None  # type: ignore[assignment,misc]
-    _AD_ENGINE_OK = False
+from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread, QSize
+from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor, QIcon
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1014,8 +1024,28 @@ class CriteriaTab(QWidget):
         }
 
 
+
 class InspectionTab(QWidget):
     mode_changed = pyqtSignal(str)
+
+    def _on_mode_changed(self):
+        # Switch UI elements based on selected mode
+        if self.rb_ccv.isChecked():
+            # Show CCV controls, hide AD
+            for group in self._roi_groups:
+                group.show()
+            self._ad_status.hide()
+            self.inspect_btn.setText("Inspect")
+            self.inspect_btn.setToolTip("Run inspection using only the checked criteria")
+        else:
+            # Hide CCV controls, show AD
+            for group in self._roi_groups:
+                group.hide()
+            self._ad_status.show()
+            self.inspect_btn.setText("Run AD Inspection")
+            self.inspect_btn.setToolTip("Run anomaly detection inspection on the full frame")
+        # Optionally, reset overlays/status
+        self.on_reset()
 
     def __init__(self, camera_panel, camera_id: int, pipeline: VisionPipeline,
                  criteria_tab: "CriteriaTab", roi_tabs: list = None, parent=None):
@@ -1033,6 +1063,21 @@ class InspectionTab(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
+
+        # ── Mode selector ──
+        mode_group = QGroupBox("Inspection Mode")
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.setContentsMargins(8, 8, 8, 8)
+        mode_layout.setSpacing(8)
+        self.rb_ccv = QRadioButton("CCV (Classical Vision)")
+        self.rb_ad = QRadioButton("AD (Anomaly Detection)")
+        self.rb_ccv.setChecked(True)
+        self.rb_ccv.toggled.connect(self._on_mode_changed)
+        self.rb_ad.toggled.connect(self._on_mode_changed)
+        mode_layout.addWidget(self.rb_ccv)
+        mode_layout.addWidget(self.rb_ad)
+        layout.addWidget(mode_group)
+
         # ── Action buttons ──
         action_group = QGroupBox("Actions")
         action_layout = QVBoxLayout(action_group)
@@ -1040,7 +1085,7 @@ class InspectionTab(QWidget):
 
         self.inspect_btn = QPushButton("Inspect")
         self.inspect_btn.setObjectName("inspect_btn")
-        self.inspect_btn.setToolTip("Run inspection using only the checked criteria")
+        self.inspect_btn.setToolTip("Run inspection using the selected mode")
 
         self.reset_btn = QPushButton("Reset")
         self.reset_btn.setObjectName("reset_btn")
@@ -1055,12 +1100,23 @@ class InspectionTab(QWidget):
 
         layout.addWidget(action_group)
 
-        # ── ROI previews ──
+
+        # ── ROI previews (CCV only) ──
         self._roi_previews = []
+        self._roi_groups = []
         for i in range(2):
             group, preview = self._build_roi_group(i)
             self._roi_previews.append(preview)
+            self._roi_groups.append(group)
             layout.addWidget(group)
+
+        # ── AD preview/status (AD only) ──
+        self._ad_status = QLabel("Ready for AD inspection.")
+        self._ad_status.setWordWrap(True)
+        self._ad_status.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self._ad_status.setMinimumHeight(48)
+        self._ad_status.hide()
+        layout.addWidget(self._ad_status)
 
         # ── Status ──
         self.status_label = QLabel("Ready.")
@@ -1144,9 +1200,27 @@ class InspectionTab(QWidget):
             self.status_label.setText(f"Inspection error: {exc}")
 
     def _run_inspect(self, silent: bool = False):
-        if self._rb_ad.isChecked():
+        if self.rb_ad.isChecked():
             self._run_inspect_ad()
             return
+            def _on_mode_changed(self):
+                # Switch UI elements based on selected mode
+                if self.rb_ccv.isChecked():
+                    # Show CCV controls, hide AD
+                    for group in self._roi_groups:
+                        group.show()
+                    self._ad_status.hide()
+                    self.inspect_btn.setText("Inspect")
+                    self.inspect_btn.setToolTip("Run inspection using only the checked criteria")
+                else:
+                    # Hide CCV controls, show AD
+                    for group in self._roi_groups:
+                        group.hide()
+                    self._ad_status.show()
+                    self.inspect_btn.setText("Run AD Inspection")
+                    self.inspect_btn.setToolTip("Run anomaly detection inspection on the full frame")
+                # Optionally, reset overlays/status
+                self.on_reset()
         img = self.camera_panel.original_image
         if img is None:
             if not silent:
@@ -1309,13 +1383,17 @@ class SIADTab(QWidget):
         self.pipeline     = pipeline
         self._samples: list = []          # BGR ndarray crops for training
         self._worker = None               # _TrainWorker | None
+        self._model_dir = Path(__file__).resolve().parents[1] / "models" / "efficientad"
+        self._model_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create engine if torch is available
-        if _AD_ENGINE_OK:
+        # Create engine when torch is available; keep failure details for UI.
+        engine_err = _AD_ENGINE_ERR
+        if _AD_ENGINE_OK and _EfficientADEngine is not None:
             try:
                 self._engine = _EfficientADEngine()
-            except RuntimeError:
+            except Exception as exc:
                 self._engine = None
+                engine_err = str(exc)
         else:
             self._engine = None
 
@@ -1338,9 +1416,14 @@ class SIADTab(QWidget):
         layout.addWidget(desc)
 
         if self._engine is None:
-            warn = QLabel(
+            warn_text = (
                 "\u26a0  torch / torchvision not installed.\n"
                 "Run:  pip install torch torchvision"
+            )
+            if engine_err:
+                warn_text += f"\nDetails: {engine_err}"
+            warn = QLabel(
+                warn_text
             )
             warn.setStyleSheet("color: #cc6622; font-size: 10px; padding: 4px;")
             warn.setWordWrap(True)
@@ -1404,15 +1487,20 @@ class SIADTab(QWidget):
 
         # ── Model persistence ──
         persist_grp = QGroupBox("Model File")
-        pg = QHBoxLayout(persist_grp)
+        pg = QVBoxLayout(persist_grp)
         pg.setContentsMargins(8, 8, 8, 8); pg.setSpacing(6)
-        save_btn = QPushButton("Save .pt")
-        save_btn.setMinimumHeight(28)
-        save_btn.clicked.connect(self._on_save)
-        load_btn = QPushButton("Load .pt")
-        load_btn.setMinimumHeight(28)
-        load_btn.clicked.connect(self._on_load)
-        pg.addWidget(save_btn); pg.addWidget(load_btn)
+        model_hint = QLabel(
+            "Trained models are auto-saved with today's date. "
+            "Select a model below to use it."
+        )
+        model_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        model_hint.setWordWrap(True)
+        pg.addWidget(model_hint)
+        self._model_combo = QComboBox()
+        self._model_combo.setMinimumHeight(28)
+        self._model_combo.currentIndexChanged.connect(self._on_model_selected)
+        self._model_combo.setEnabled(self._engine is not None)
+        pg.addWidget(self._model_combo)
         layout.addWidget(persist_grp)
 
         # ── Inference ──
@@ -1421,7 +1509,7 @@ class SIADTab(QWidget):
         ig.setContentsMargins(8, 8, 8, 8); ig.setSpacing(5)
         self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
         self.sl_threshold.setToolTip(
-            "Anomaly score above this value is FAIL (0\u2013100 maps to 0.00\u20131.00).")
+            "Anomaly score below this value is FAIL (0\u2013100 maps to 0.00\u20131.00).")
         ig.addWidget(self.sl_threshold)
         self.run_btn = QPushButton("\ud83d\udd0d  Run EfficientAD Inspection")
         self.run_btn.setObjectName("inspect_btn")
@@ -1437,6 +1525,7 @@ class SIADTab(QWidget):
         layout.addWidget(self.status_label)
 
         layout.addStretch()
+        self._refresh_model_list()
 
     # ── helpers ──
 
@@ -1463,6 +1552,26 @@ class SIADTab(QWidget):
             self._train_status.setText("Status: not trained")
             self._train_status.setStyleSheet(self._SS_BAD)
             self.run_btn.setEnabled(False)
+
+    def _autosave_model_path(self) -> Path:
+        """Return today's dated model path (YYYY-MM-DD.pt)."""
+        return self._model_dir / f"{date.today().isoformat()}.pt"
+
+    def _refresh_model_list(self, select_name: str = None):
+        """Reload saved EfficientAD models into the dropdown."""
+        if not hasattr(self, "_model_combo"):
+            return
+        models = sorted(self._model_dir.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        self._model_combo.blockSignals(True)
+        self._model_combo.clear()
+        self._model_combo.addItem("Select saved model...", None)
+        for p in models:
+            self._model_combo.addItem(p.name, str(p))
+        self._model_combo.blockSignals(False)
+        if select_name:
+            idx = self._model_combo.findText(select_name)
+            if idx >= 0:
+                self._model_combo.setCurrentIndex(idx)
 
     # ── slots ──
 
@@ -1518,44 +1627,33 @@ class SIADTab(QWidget):
     def _on_train_finished(self, success: bool, msg: str):
         self._progress.setVisible(False)
         self._worker = None
-        self.status_label.setText(msg)
+        status_msg = msg
         if success:
             self._train_status.setText(msg)
             self._train_status.setStyleSheet(self._SS_OK)
+            try:
+                path = self._autosave_model_path()
+                self._engine.save(str(path))
+                self._refresh_model_list(select_name=path.name)
+                status_msg = f"{msg} | Auto-saved: {path.name}"
+            except Exception as exc:
+                status_msg = f"{msg} | Auto-save error: {exc}"
         else:
             self._train_status.setText(f"Failed: {msg}")
             self._train_status.setStyleSheet(self._SS_BAD)
+        self.status_label.setText(status_msg)
         self._refresh_ui()
 
-    def _on_save(self):
-        if self._engine is None or not self._engine.trained:
-            self.status_label.setText("Nothing to save \u2014 train first.")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save EfficientAD Model", "efficientad_model.pt",
-            "PyTorch checkpoint (*.pt)"
-        )
-        if not path:
-            return
-        try:
-            self._engine.save(path)
-            self.status_label.setText(f"Model saved: {path}")
-        except Exception as exc:
-            self.status_label.setText(f"Save error: {exc}")
-
-    def _on_load(self):
+    def _on_model_selected(self, index: int):
         if self._engine is None:
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load EfficientAD Model", "",
-            "PyTorch checkpoint (*.pt)"
-        )
+        path = self._model_combo.itemData(index)
         if not path:
             return
         try:
             self._engine.load(path)
             self._refresh_ui()
-            self.status_label.setText(f"Model loaded: {path}")
+            self.status_label.setText(f"Model selected: {Path(path).name}")
         except Exception as exc:
             self.status_label.setText(f"Load error: {exc}")
 
@@ -1565,18 +1663,27 @@ class SIADTab(QWidget):
             self.status_label.setText(
                 "No image loaded \u2014 drop an image onto the camera view first.")
             return
-        self.status_label.setText("Running EfficientAD\u2026")
-        t0 = time.perf_counter()
-        result_img, report, abs_rois = self.pipeline.inspect_siad(
-            img, self.camera_panel.rois,
-            engine=self._engine,
-            threshold=self.sl_threshold.value() / 100.0,
-        )
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        if result_img is not None:
-            _draw_inspection_time(result_img, elapsed_ms)
-            self.camera_panel.set_overlay(result_img)
-        self.status_label.setText(report or "EfficientAD complete.")
+        self.status_label.setText("Running EfficientAD…")
+        try:
+            t0 = time.perf_counter()
+            result_img, report, abs_rois = self.pipeline.inspect_siad(
+                img, self.camera_panel.rois,
+                engine=self._engine,
+                threshold=self.sl_threshold.value() / 100.0,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            if result_img is not None:
+                _draw_inspection_time(result_img, elapsed_ms)
+                self.camera_panel.set_overlay(result_img)
+            self.status_label.setText(report or "EfficientAD complete.")
+        except Exception as exc:
+            self.status_label.setText(f"EfficientAD run error: {exc}")
+
+    def get_engine(self):
+        return self._engine
+
+    def get_threshold(self) -> float:
+        return float(self.sl_threshold.value() / 100.0)
 
 
 class MIADTab(QWidget):
@@ -1749,6 +1856,41 @@ class CameraTab(QWidget):
         # ── Criteria sub-tab (created before Inspection so it can be passed in) ──
         self.criteria = CriteriaTab()
 
+        # ── Trigger sub-tab (new) ──
+        class TriggerTab(QWidget):
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                layout = QVBoxLayout(self)
+                layout.setContentsMargins(8, 8, 8, 8)
+                layout.setSpacing(8)
+                label = QLabel("Set trigger threshold for average light value. When the average light exceeds this value, inspection will be triggered.")
+                label.setWordWrap(True)
+                layout.addWidget(label)
+                self.light_slider = LabeledSlider("Light Trigger", 0, 255, 128)
+                self.light_slider.setToolTip("Trigger inspection when average light is above this value.")
+                layout.addWidget(self.light_slider)
+                self.dark_slider = LabeledSlider("Dark Reset", 0, 255, 80)
+                self.dark_slider.setToolTip("Re-arm trigger when average light is below this value.")
+                layout.addWidget(self.dark_slider)
+                self.current_light_label = QLabel("Current average light: 0.0")
+                self.current_light_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+                layout.addWidget(self.current_light_label)
+                hint = QLabel("Sequence: dark (reset) → light (trigger) → dark (reset)")
+                hint.setStyleSheet("color: #777777; font-size: 10px;")
+                hint.setWordWrap(True)
+                layout.addWidget(hint)
+
+            def get_light_threshold(self):
+                return int(self.light_slider.value())
+
+            def get_dark_threshold(self):
+                return int(self.dark_slider.value())
+
+            def set_current_light(self, value: float):
+                self.current_light_label.setText(f"Current average light: {float(value):.1f}")
+
+        self.trigger_tab = TriggerTab()
+
         # ── Inspection first ──
         self.inspection_tab = InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
                                             roi_tabs=[roi1, roi2])
@@ -1757,16 +1899,17 @@ class CameraTab(QWidget):
             "Inspection",
         )
 
+
         # ── Remaining tabs ──
         self.learn_tab = LearnTab(camera_panel, camera_id, self.pipeline)
         sub_tabs.addTab(_wrap(self.learn_tab), "Learn")
         sub_tabs.addTab(_wrap(roi1), "ROI 1")
         sub_tabs.addTab(_wrap(roi2), "ROI 2")
         sub_tabs.addTab(_wrap(self.criteria), "Criteria")
-        sub_tabs.addTab(
-            _wrap(SIADTab(camera_panel, camera_id, self.pipeline)), "AD")
-        sub_tabs.addTab(
-            _wrap(MIADTab(camera_panel, camera_id, self.pipeline)), "AD1")
+        sub_tabs.addTab(_wrap(self.trigger_tab), "Trigger")
+        self.siad_tab = SIADTab(camera_panel, camera_id, self.pipeline)
+        sub_tabs.addTab(_wrap(self.siad_tab), "AD")
+        sub_tabs.addTab(_wrap(MIADTab(camera_panel, camera_id, self.pipeline)), "AD1")
 
         self.learn_tab.mode_changed.connect(self._on_learn_mode_changed)
         self.inspection_tab.mode_changed.connect(self._on_inspect_mode_changed)
@@ -1785,6 +1928,21 @@ class CameraTab(QWidget):
         elif self._learn_live_enabled:
             self.learn_tab.on_learn(silent=True)
 
+    def get_trigger_threshold(self) -> int:
+        return int(self.trigger_tab.get_light_threshold())
+
+    def get_trigger_dark_threshold(self) -> int:
+        return int(self.trigger_tab.get_dark_threshold())
+
+    def set_current_trigger_light(self, value: float):
+        self.trigger_tab.set_current_light(value)
+
+    def get_siad_engine(self):
+        return self.siad_tab.get_engine()
+
+    def get_siad_threshold(self) -> float:
+        return self.siad_tab.get_threshold()
+
 
 # ──────────────────────────────────────────────────────────────────────
 # Dual-camera inspection tab
@@ -1801,16 +1959,55 @@ class DualInspectionTab(QWidget):
     def __init__(self,
                  cam1_panel, pipeline1: VisionPipeline, criteria1: CriteriaTab,
                  cam2_panel, pipeline2: VisionPipeline, criteria2: CriteriaTab,
+                 trigger_getters=None,
+                 dark_trigger_getters=None,
+                 light_value_setters=None,
+                 siad_engine_getters=None,
+                 siad_threshold_getters=None,
                  parent=None):
         super().__init__(parent)
         self._cams = [
             (cam1_panel, pipeline1, criteria1),
             (cam2_panel, pipeline2, criteria2),
         ]
+        self._trigger_getters = trigger_getters or [lambda: 128, lambda: 128]
+        self._dark_trigger_getters = dark_trigger_getters or [lambda: 64, lambda: 64]
+        self._light_value_setters = light_value_setters or [lambda _v: None, lambda _v: None]
+        self._siad_engine_getters = siad_engine_getters or [lambda: None, lambda: None]
+        self._siad_threshold_getters = siad_threshold_getters or [lambda: 0.5, lambda: 0.5]
+        self._auto_enabled = False
+        self._trigger_armed = [True, True]
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
+
+
+        # ── Mode selector ──
+        mode_group = QGroupBox("Inspection Mode")
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.setContentsMargins(8, 8, 8, 8)
+        mode_layout.setSpacing(8)
+        self.rb_ccv = QRadioButton("CCV (Classical Vision)")
+        self.rb_ad = QRadioButton("AD (Anomaly Detection)")
+        self.rb_ccv.setChecked(True)
+        self.rb_ccv.toggled.connect(self._on_mode_changed)
+        self.rb_ad.toggled.connect(self._on_mode_changed)
+        mode_layout.addWidget(self.rb_ccv)
+        mode_layout.addWidget(self.rb_ad)
+        layout.addWidget(mode_group)
+
+        camera_sel_group = QGroupBox("Camera Participation")
+        camera_sel_layout = QVBoxLayout(camera_sel_group)
+        camera_sel_layout.setContentsMargins(8, 8, 8, 8)
+        camera_sel_layout.setSpacing(6)
+        self.sl_use_cam1 = LabeledSlider("Use Camera 1", 0, 1, 1)
+        self.sl_use_cam1.setToolTip("Set to 1 to include Camera 1 in global inspection, 0 to skip.")
+        self.sl_use_cam2 = LabeledSlider("Use Camera 2", 0, 1, 1)
+        self.sl_use_cam2.setToolTip("Set to 1 to include Camera 2 in global inspection, 0 to skip.")
+        camera_sel_layout.addWidget(self.sl_use_cam1)
+        camera_sel_layout.addWidget(self.sl_use_cam2)
+        layout.addWidget(camera_sel_group)
 
         # ── Action buttons ──
         action_group = QGroupBox("Actions")
@@ -1822,16 +2019,23 @@ class DualInspectionTab(QWidget):
         self.inspect_btn.setMinimumHeight(34)
         self.inspect_btn.setToolTip("Run inspection on both cameras simultaneously")
 
+        self.auto_btn = QPushButton("Auto Inspect")
+        self.auto_btn.setObjectName("auto_inspect_btn")
+        self.auto_btn.setMinimumHeight(34)
+        self.auto_btn.setToolTip("Enable autonomous inspection trigger for both cameras")
+
         self.reset_btn = QPushButton("Reset All")
         self.reset_btn.setObjectName("reset_btn")
         self.reset_btn.setMinimumHeight(34)
         self.reset_btn.setToolTip("Reset overlays and ROI boxes on both cameras")
 
         action_layout.addWidget(self.inspect_btn)
+        action_layout.addWidget(self.auto_btn)
         action_layout.addWidget(self.reset_btn)
         layout.addWidget(action_group)
 
         # ── ROI previews per camera ──
+        self._camera_roi_groups = []
         self._roi_previews = [[], []]   # [cam_idx][roi_idx]
         for cam_idx, (cam_panel, _, _) in enumerate(self._cams):
             cam_num = cam_idx + 1
@@ -1839,8 +2043,11 @@ class DualInspectionTab(QWidget):
             cam_layout = QVBoxLayout(cam_group)
             cam_layout.setContentsMargins(8, 8, 8, 8)
             cam_layout.setSpacing(6)
+            self._camera_roi_groups.append(cam_group)
 
-            roi_row = QHBoxLayout()
+            roi_container = QWidget()
+            roi_row = QHBoxLayout(roi_container)
+            roi_row.setContentsMargins(0, 0, 0, 0)
             roi_row.setSpacing(8)
             for roi_idx in range(2):
                 col = QVBoxLayout()
@@ -1854,7 +2061,7 @@ class DualInspectionTab(QWidget):
                 roi_row.addLayout(col)
                 self._roi_previews[cam_idx].append(preview)
 
-            cam_layout.addLayout(roi_row)
+            cam_layout.addWidget(roi_container)
             layout.addWidget(cam_group)
 
             # Update previews when an ROI is drawn on this camera
@@ -1862,6 +2069,27 @@ class DualInspectionTab(QWidget):
                 lambda cid, ridx, rect, ci=cam_idx, cp=cam_panel:
                     self._on_roi_drawn(ci, cp, ridx)
             )
+
+        # ── AD history stack (shown only in AD mode) ──
+        self._history_max = 6
+        self._history_labels = [[], []]
+        self._ad_history_group = QGroupBox("AD Auto Inspection History")
+        hist_layout = QHBoxLayout(self._ad_history_group)
+        hist_layout.setContentsMargins(8, 8, 8, 8)
+        hist_layout.setSpacing(12)
+        self._history_columns = []
+        for cam_idx in range(2):
+            col_widget = QWidget()
+            col_layout = QVBoxLayout(col_widget)
+            col_layout.setContentsMargins(0, 0, 0, 0)
+            col_layout.setSpacing(6)
+            title = QLabel(f"Camera {cam_idx + 1}")
+            title.setStyleSheet("color: #bbbbbb; font-size: 11px; font-weight: bold;")
+            col_layout.addWidget(title)
+            self._history_columns.append(col_layout)
+            hist_layout.addWidget(col_widget)
+        self._ad_history_group.hide()
+        layout.addWidget(self._ad_history_group)
 
         # ── Status ──
         self.status_label = QLabel("Ready.")
@@ -1874,9 +2102,96 @@ class DualInspectionTab(QWidget):
         layout.addStretch()
 
         self.inspect_btn.clicked.connect(self.on_inspect_all)
+        self.auto_btn.clicked.connect(self.on_toggle_auto)
         self.reset_btn.clicked.connect(self.on_reset_all)
+        self._on_mode_changed()
 
     # ------------------------------------------------------------------
+
+    def is_auto_enabled(self) -> bool:
+        return self._auto_enabled
+
+    def _active_camera_indices(self):
+        active = []
+        if self.sl_use_cam1.value() == 1:
+            active.append(0)
+        if self.sl_use_cam2.value() == 1:
+            active.append(1)
+        if not active:
+            active = [0]
+        return active
+
+    def _on_mode_changed(self):
+        is_ad = self.rb_ad.isChecked()
+        for group in self._camera_roi_groups:
+            group.setVisible(not is_ad)
+        self._ad_history_group.setVisible(is_ad)
+
+    def _to_thumb_pixmap(self, bgr: np.ndarray) -> QPixmap:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
+        return QPixmap.fromImage(qimg.copy()).scaled(
+            220, 132, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+
+    def _append_history(self, cam_idx: int, result_img: np.ndarray, report: str):
+        if result_img is None:
+            return
+        lbl = QLabel()
+        lbl.setPixmap(self._to_thumb_pixmap(result_img))
+        lbl.setToolTip(report or "AD result")
+        lbl.setStyleSheet("border: 1px solid #444444; padding: 1px;")
+        col = self._history_columns[cam_idx]
+        self._history_labels[cam_idx].insert(0, lbl)
+        col.insertWidget(1, lbl)
+        while len(self._history_labels[cam_idx]) > self._history_max:
+            old = self._history_labels[cam_idx].pop()
+            old.setParent(None)
+
+    def _run_camera_inspection(self, cam_idx: int):
+        cam_panel, pipeline, criteria_tab = self._cams[cam_idx]
+        cam_num = cam_idx + 1
+        img = cam_panel.original_image
+        if img is None:
+            return f"Camera {cam_num}: No image loaded."
+        t0 = time.perf_counter()
+        if self.rb_ad.isChecked():
+            result_img, report, abs_rois = pipeline.inspect_siad(
+                img, cam_panel.rois,
+                engine=self._siad_engine_getters[cam_idx](),
+                threshold=float(self._siad_threshold_getters[cam_idx]()),
+            )
+            if result_img is not None:
+                self._append_history(cam_idx, result_img, report)
+        else:
+            has_rois = (
+                any(r is not None for r in cam_panel.rois)
+                or pipeline.has_roi_defined
+            )
+            if not has_rois:
+                return f"Camera {cam_num}: No ROIs defined."
+            result_img, report, abs_rois = pipeline.inspect(
+                img, cam_panel.rois, criteria_tab.get_enabled_checks()
+            )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if result_img is not None:
+            _draw_inspection_time(result_img, elapsed_ms)
+            cam_panel.set_overlay(result_img)
+        for i, roi_def in enumerate(abs_rois):
+            if roi_def is not None:
+                cx, cy, w, h, ang = roi_def
+                cam_panel.rois[i] = QRect(int(cx - w / 2), int(cy - h / 2), int(w), int(h))
+                cam_panel.roi_angles[i] = ang
+            else:
+                cam_panel.rois[i] = None
+                cam_panel.roi_angles[i] = 0.0
+        cam_panel.update()
+        for i, roi_def in enumerate(abs_rois):
+            if roi_def is not None and i < len(self._roi_previews[cam_idx]):
+                crop = cam_panel.get_roi_crop(i)
+                self._roi_previews[cam_idx][i].update_from_image(crop)
+        return f"Camera {cam_num}: {report or 'OK'}"
 
     def _on_roi_drawn(self, cam_idx: int, cam_panel, roi_index: int):
         crop = cam_panel.get_roi_crop(roi_index)
@@ -1892,49 +2207,61 @@ class DualInspectionTab(QWidget):
 
     def _run_inspect_all(self, silent: bool = False):
         reports = []
-        for cam_idx, (cam_panel, pipeline, criteria_tab) in enumerate(self._cams):
-            cam_num = cam_idx + 1
-            img = cam_panel.original_image
-            if img is None:
-                reports.append(f"Camera {cam_num}: No image loaded.")
-                continue
-            has_rois = (
-                any(r is not None for r in cam_panel.rois)
-                or pipeline.has_roi_defined
-            )
-            if not has_rois:
-                reports.append(f"Camera {cam_num}: No ROIs defined.")
-                continue
-            t0 = time.perf_counter()
-            result_img, report, abs_rois = pipeline.inspect(
-                img, cam_panel.rois, criteria_tab.get_enabled_checks()
-            )
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            if result_img is not None:
-                _draw_inspection_time(result_img, elapsed_ms)
-                cam_panel.set_overlay(result_img)
-            # abs_rois: list of (cx, cy, w, h, angle) or None per slot
-            for i, roi_def in enumerate(abs_rois):
-                if roi_def is not None:
-                    cx, cy, w, h, ang = roi_def
-                    cam_panel.rois[i] = QRect(int(cx - w / 2), int(cy - h / 2), int(w), int(h))
-                    cam_panel.roi_angles[i] = ang
-                else:
-                    cam_panel.rois[i] = None
-                    cam_panel.roi_angles[i] = 0.0
-            cam_panel.update()
-            for i, roi_def in enumerate(abs_rois):
-                if roi_def is not None and i < len(self._roi_previews[cam_idx]):
-                    crop = cam_panel.get_roi_crop(i)
-                    self._roi_previews[cam_idx][i].update_from_image(crop)
-            reports.append(f"Camera {cam_num}: {report or 'OK'}")
+        for cam_idx in self._active_camera_indices():
+            reports.append(self._run_camera_inspection(cam_idx))
         if not silent:
             self.status_label.setText("\n".join(reports))
-        self.mode_changed.emit("dual-inspect")
+        self.mode_changed.emit("dual-auto" if self._auto_enabled else "dual-inspect")
+
+    def on_toggle_auto(self):
+        self._auto_enabled = not self._auto_enabled
+        self._trigger_armed = [True, True]
+        if self._auto_enabled:
+            self.auto_btn.setText("Stop Auto")
+            self.status_label.setText("Auto Inspect ON: waiting for dark → light trigger.")
+            self.mode_changed.emit("dual-auto")
+        else:
+            self.auto_btn.setText("Auto Inspect")
+            self.status_label.setText("Auto Inspect OFF.")
+            self.mode_changed.emit("none")
+
+    def process_live_frame(self, camera_id: int, allow_auto: bool = True):
+        cam_idx = camera_id - 1
+        if cam_idx < 0 or cam_idx >= len(self._cams):
+            return
+        cam_panel, _pipeline, _criteria = self._cams[cam_idx]
+        img = cam_panel.original_image
+        if img is None:
+            return
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        avg_light = float(np.mean(gray))
+        self._light_value_setters[cam_idx](avg_light)
+
+        if not allow_auto or (not self._auto_enabled):
+            return
+        if cam_idx not in self._active_camera_indices():
+            return
+
+        threshold = float(self._trigger_getters[cam_idx]())
+        dark_threshold = float(self._dark_trigger_getters[cam_idx]())
+        cam_panel.set_trigger_live_preview(img)
+        if self._trigger_armed[cam_idx] and avg_light >= threshold:
+            report = self._run_camera_inspection(cam_idx)
+            self._trigger_armed[cam_idx] = False
+            self.status_label.setText(
+                f"Trigger Camera {camera_id}: avg={avg_light:.1f} >= {threshold:.1f} | {report}"
+            )
+        elif (not self._trigger_armed[cam_idx]) and avg_light <= dark_threshold:
+            self._trigger_armed[cam_idx] = True
 
     def on_reset_all(self):
         for cam_panel, _, _ in self._cams:
             cam_panel.reset_overlay()
+            cam_panel.set_trigger_preview_mode(False)
+        for cam_idx in range(2):
+            for lbl in self._history_labels[cam_idx]:
+                lbl.setParent(None)
+            self._history_labels[cam_idx].clear()
         self.status_label.setText("Both cameras reset.")
         self.mode_changed.emit("none")
 
@@ -2087,11 +2414,219 @@ class _RecipePlaceholder(QWidget):
 
 # ──────────────────────────────────────────────────────────────────────
 
+class ReceivedImagesTab(QWidget):
+    """Test tab: collect received frames, run Learn on all, and show the best-centered result."""
+
+    def __init__(self, learn_param_getters=None, parent=None):
+        super().__init__(parent)
+        self._learn_param_getters = learn_param_getters or {}
+        self._samples = []
+        self._max_samples = 80
+        self._cam_counts = {1: 0, 2: 0}
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        info = QLabel(
+            "Incoming frames are stored here for testing. Click 'Run Learn on All' to process all received images "
+            "and select the best frame (object closest to image center)."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        layout.addWidget(info)
+
+        best_group = QGroupBox("Best Result")
+        best_layout = QVBoxLayout(best_group)
+        best_layout.setContentsMargins(8, 8, 8, 8)
+        best_layout.setSpacing(6)
+        self.best_preview = QLabel("No result yet")
+        self.best_preview.setFixedSize(320, 180)
+        self.best_preview.setAlignment(Qt.AlignCenter)
+        self.best_preview.setStyleSheet(
+            "background-color: #111111; border: 1px dashed #444444; color: #666666;"
+        )
+        self.best_info = QLabel("Run Learn on All after collecting images.")
+        self.best_info.setWordWrap(True)
+        self.best_info.setStyleSheet("color: #9f9f9f; font-size: 11px;")
+        best_layout.addWidget(self.best_preview, alignment=Qt.AlignCenter)
+        best_layout.addWidget(self.best_info)
+        layout.addWidget(best_group)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.run_btn = QPushButton("Run Learn on All")
+        self.clear_btn = QPushButton("Clear Received")
+        btn_row.addWidget(self.run_btn)
+        btn_row.addWidget(self.clear_btn)
+        layout.addLayout(btn_row)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setViewMode(QListWidget.IconMode)
+        self.list_widget.setIconSize(QSize(140, 105))
+        self.list_widget.setResizeMode(QListWidget.Adjust)
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setSpacing(8)
+        self.list_widget.setMinimumHeight(220)
+        layout.addWidget(self.list_widget)
+
+        self.status_label = QLabel("Waiting for received images.")
+        self.status_label.setStyleSheet("color: #888888; font-size: 11px;")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.run_btn.clicked.connect(self.run_learn_on_all)
+        self.clear_btn.clicked.connect(self.clear_received)
+
+    def add_frame(self, camera_id: int, frame_bgr: np.ndarray):
+        if frame_bgr is None:
+            return
+        if camera_id not in self._cam_counts:
+            self._cam_counts[camera_id] = 0
+        self._cam_counts[camera_id] += 1
+        seq = self._cam_counts[camera_id]
+
+        frame = cv2.resize(frame_bgr, (640, 480), interpolation=cv2.INTER_AREA)
+        self._samples.append({
+            "camera_id": int(camera_id),
+            "seq": int(seq),
+            "image": frame.copy(),
+        })
+        if len(self._samples) > self._max_samples:
+            self._samples = self._samples[-self._max_samples:]
+        self._refresh_sample_grid()
+
+    def clear_received(self):
+        self._samples.clear()
+        self.list_widget.clear()
+        self.best_preview.setPixmap(QPixmap())
+        self.best_preview.setText("No result yet")
+        self.best_info.setText("Run Learn on All after collecting images.")
+        self.status_label.setText("Received images cleared.")
+
+    def run_learn_on_all(self):
+        if not self._samples:
+            self.status_label.setText("No received images yet.")
+            return
+
+        results = []
+        img_cx = 640.0 / 2.0
+        img_cy = 480.0 / 2.0
+
+        for idx, sample in enumerate(self._samples):
+            cam_id = sample["camera_id"]
+            params_getter = self._learn_param_getters.get(cam_id)
+            params = params_getter() if callable(params_getter) else None
+
+            pipe = VisionPipeline()
+            overlay = pipe.learn(sample["image"], params)
+            bbox = pipe.terminal_bbox
+
+            if bbox is None:
+                results.append({
+                    "idx": idx,
+                    "ok": False,
+                    "distance": float("inf"),
+                    "overlay": overlay if overlay is not None else sample["image"],
+                })
+                continue
+
+            x, y, w, h = bbox
+            cx = float(x) + float(w) / 2.0
+            cy = float(y) + float(h) / 2.0
+            dist = float(np.hypot(cx - img_cx, cy - img_cy))
+            vis = (overlay if overlay is not None else sample["image"]).copy()
+            cv2.circle(vis, (int(img_cx), int(img_cy)), 4, (0, 220, 220), -1)
+            cv2.circle(vis, (int(cx), int(cy)), 4, (0, 255, 80), -1)
+            cv2.putText(
+                vis,
+                f"d={dist:.1f}px",
+                (10, 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (80, 255, 160),
+                2,
+                cv2.LINE_AA,
+            )
+            results.append({
+                "idx": idx,
+                "ok": True,
+                "distance": dist,
+                "overlay": vis,
+            })
+
+        valid = [r for r in results if r["ok"]]
+        if not valid:
+            self.status_label.setText("Learn did not detect terminal outline in any received image.")
+            self.best_preview.setPixmap(QPixmap())
+            self.best_preview.setText("No valid Learn result")
+            self.best_info.setText("Try adjusting Learn sliders or capturing cleaner trigger frames.")
+            self._refresh_sample_grid(results=results, best_idx=None)
+            return
+
+        best = min(valid, key=lambda r: r["distance"])
+        best_idx = best["idx"]
+        best_sample = self._samples[best_idx]
+        best_pix = self._to_pixmap(best["overlay"], 320, 180)
+        self.best_preview.setPixmap(best_pix)
+        self.best_preview.setText("")
+        self.best_info.setText(
+            f"Best: Camera {best_sample['camera_id']} image #{best_sample['seq']} | "
+            f"center distance={best['distance']:.1f}px"
+        )
+        self.status_label.setText(
+            f"Processed {len(self._samples)} images, valid Learn detections: {len(valid)}."
+        )
+        self._refresh_sample_grid(results=results, best_idx=best_idx)
+
+    def _refresh_sample_grid(self, results=None, best_idx=None):
+        self.list_widget.clear()
+        by_idx = {}
+        if results is not None:
+            for r in results:
+                by_idx[r["idx"]] = r
+
+        for idx, sample in enumerate(self._samples):
+            res = by_idx.get(idx)
+            thumb_src = res["overlay"] if res is not None else sample["image"]
+            icon = QIcon(self._to_pixmap(thumb_src, 140, 105))
+
+            text = f"C{sample['camera_id']} #{sample['seq']}"
+            if res is None:
+                text += "\nPending"
+            elif not res["ok"]:
+                text += "\nNo contour"
+            else:
+                text += f"\nd={res['distance']:.1f}px"
+            if best_idx is not None and idx == best_idx:
+                text += "\nBEST"
+
+            item = QListWidgetItem(icon, text)
+            self.list_widget.addItem(item)
+
+    @staticmethod
+    def _to_pixmap(bgr: np.ndarray, width: int, height: int) -> QPixmap:
+        if bgr is None or bgr.size == 0:
+            blank = QPixmap(width, height)
+            blank.fill(QColor("#111111"))
+            return blank
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, w = rgb.shape[:2]
+        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888)
+        return QPixmap.fromImage(qimg.copy()).scaled(
+            width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+
+
+# ──────────────────────────────────────────────────────────────────────
+
 class SettingsPanel(QWidget):
     def __init__(self, camera1_panel, camera2_panel, parent=None):
         super().__init__(parent)
         self.setMinimumWidth(420)
         self.setMaximumWidth(700)
+        self._camera1_panel = camera1_panel
+        self._camera2_panel = camera2_panel
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -2110,26 +2645,77 @@ class SettingsPanel(QWidget):
         self.dual_tab = DualInspectionTab(
             camera1_panel, self.cam1_tab.pipeline, self.cam1_tab.criteria,
             camera2_panel, self.cam2_tab.pipeline, self.cam2_tab.criteria,
+            trigger_getters=[
+                self.cam1_tab.get_trigger_threshold,
+                self.cam2_tab.get_trigger_threshold,
+            ],
+            dark_trigger_getters=[
+                self.cam1_tab.get_trigger_dark_threshold,
+                self.cam2_tab.get_trigger_dark_threshold,
+            ],
+            light_value_setters=[
+                self.cam1_tab.set_current_trigger_light,
+                self.cam2_tab.set_current_trigger_light,
+            ],
+            siad_engine_getters=[
+                self.cam1_tab.get_siad_engine,
+                self.cam2_tab.get_siad_engine,
+            ],
+            siad_threshold_getters=[
+                self.cam1_tab.get_siad_threshold,
+                self.cam2_tab.get_siad_threshold,
+            ],
         )
 
-        tabs = QTabWidget()
-        tabs.addTab(_scroll(self.dual_tab), "Inspection")
-        tabs.addTab(self.cam1_tab, "Camera 1")
-        tabs.addTab(self.cam2_tab, "Camera 2")
-        tabs.addTab(_RecipePlaceholder(), "Recipe")
+        self._tabs = QTabWidget()
+        self._tabs.addTab(_scroll(self.dual_tab), "Inspection")
+        self._tabs.addTab(self.cam1_tab, "Camera 1")
+        self._tabs.addTab(self.cam2_tab, "Camera 2")
+        self.received_tab = ReceivedImagesTab(
+            learn_param_getters={
+                1: self.cam1_tab.learn_tab.get_params,
+                2: self.cam2_tab.learn_tab.get_params,
+            }
+        )
+        self._tabs.addTab(self.received_tab, "Received Images")
+        self._tabs.addTab(_RecipePlaceholder(), "Recipe")
 
-        layout.addWidget(tabs)
+        layout.addWidget(self._tabs)
 
         self.dual_tab.mode_changed.connect(self._on_dual_mode_changed)
+        self._tabs.currentChanged.connect(self._on_main_tab_changed)
         camera1_panel.image_loaded.connect(self._on_frame_loaded)
         camera2_panel.image_loaded.connect(self._on_frame_loaded)
 
     def _on_dual_mode_changed(self, mode: str):
-        self._dual_live_enabled = mode == "dual-inspect"
+        self._dual_live_enabled = mode == "dual-auto"
+        self._update_trigger_preview_mode()
+
+    def _on_main_tab_changed(self, _index: int):
+        self._update_trigger_preview_mode()
+
+    def _update_trigger_preview_mode(self):
+        enabled = (
+            self._tabs.currentIndex() == 0
+            and self.dual_tab.is_auto_enabled()
+        )
+        self._camera1_panel.set_trigger_preview_mode(enabled)
+        self._camera2_panel.set_trigger_preview_mode(enabled)
 
     def _on_frame_loaded(self, camera_id: int):
-        if self._dual_live_enabled:
-            self.dual_tab._run_inspect_all(silent=True)
+        # Keep Trigger-tab light readouts live for both cameras on every frame.
+        on_global_tab = self._tabs.currentIndex() == 0
+        self.dual_tab.process_live_frame(camera_id, allow_auto=on_global_tab)
+
+        frame = None
+        if camera_id == 1:
+            frame = self._camera1_panel.original_image
+        elif camera_id == 2:
+            frame = self._camera2_panel.original_image
+        if frame is not None:
+            self.received_tab.add_frame(camera_id, frame)
+
+        if self._dual_live_enabled and on_global_tab:
             return
         if camera_id == 1:
             self.cam1_tab.process_live_frame()

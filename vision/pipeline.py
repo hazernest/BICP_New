@@ -614,17 +614,29 @@ class VisionPipeline:
         overlay  = img.copy()
         abs_rois: list = [None, None]
         verdicts: list = []
+        has_engine = (engine is not None)
+        is_trained = bool(has_engine and getattr(engine, "trained", False))
 
+        h_img, w_img = img.shape[:2]
+        roi_items = []
         for idx, r in enumerate(rois):
             if r is None:
                 continue
+            roi_items.append((idx, r.x(), r.y(), r.width(), r.height()))
 
-            cx = r.x() + r.width()  / 2.0
-            cy = r.y() + r.height() / 2.0
-            abs_rois[idx] = (cx, cy, float(r.width()), float(r.height()), 0.0)
+        # AD fallback: if no ROI is drawn, run on the full frame.
+        using_full_frame = False
+        if not roi_items:
+            roi_items.append((None, 0, 0, w_img, h_img))
+            using_full_frame = True
 
-            x1, y1 = r.x(), r.y()
-            x2, y2 = x1 + r.width(), y1 + r.height()
+        for idx, x1, y1, w, h in roi_items:
+            cx = x1 + w / 2.0
+            cy = y1 + h / 2.0
+            if idx is not None:
+                abs_rois[idx] = (cx, cy, float(w), float(h), 0.0)
+
+            x2, y2 = x1 + w, y1 + h
 
             # ── engine not ready → placeholder ────────────────────
             if engine is None or not engine.trained:
@@ -635,7 +647,10 @@ class VisionPipeline:
                 cv2.addWeighted(tint, 0.25, roi_area, 0.75, 0, dst=roi_area)
                 _put(overlay, "EfficientAD",
                      (x1 + 4, y1 + 16), (0, 200, 255), scale=0.42)
-                _put(overlay, "Not trained — add images & train",
+                hint = "Not trained — add images & train"
+                if using_full_frame:
+                    hint = "Not trained — full-frame mode"
+                _put(overlay, hint,
                      (x1 + 4, y1 + 30), (0, 180, 255), scale=0.36)
                 verdicts.append(None)
                 continue
@@ -671,8 +686,10 @@ class VisionPipeline:
 
         # ── overall status ─────────────────────────────────────────
         active = [v for v in verdicts if v is not None]
-        if not active:
+        if not is_trained:
             status = "EfficientAD: model not trained — add good images and train."
+        elif not active:
+            status = "EfficientAD: no valid ROI prediction (check ROI bounds/image)."
         elif any(active):
             status = "EfficientAD: FAIL — anomaly detected."
         else:

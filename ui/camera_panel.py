@@ -37,8 +37,16 @@ class CameraPanel(QWidget):
         # Image state
         self.original_image: np.ndarray = None   # original BGR
         self._display_pixmap: QPixmap = None      # what is currently rendered
+        self._trigger_preview_mode = False
+        self._live_preview_pixmap: QPixmap = None
         self._hardware_enabled = False
         self._source_status = "Drop Image Here"
+
+        # FPS state
+        self._last_frame_time = None
+        self._fps = 0.0
+        self._last_pip_frame_time = None
+        self._pip_fps = 0.0
 
         # ROI state
         self.rois = [None, None]        # confirmed QRect[2]
@@ -99,15 +107,52 @@ class CameraPanel(QWidget):
     def set_frame(self, frame_bgr: np.ndarray, reset_rois: bool = False, emit_signal: bool = False):
         if frame_bgr is None:
             return
+        import time
+        now = time.perf_counter()
+        if self._last_frame_time is not None:
+            dt = now - self._last_frame_time
+            if dt > 0:
+                self._fps = 0.9 * self._fps + 0.1 * (1.0 / dt) if self._fps > 0 else 1.0 / dt
+        self._last_frame_time = now
         frame_bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
         self.original_image = frame_bgr
+        if self._trigger_preview_mode:
+            self._live_preview_pixmap = self._to_pixmap(frame_bgr)
         if reset_rois:
             self.rois = [None, None]
             self.roi_angles = [0.0, 0.0]
-        self._display_pixmap = self._to_pixmap(frame_bgr)
+        if (not self._trigger_preview_mode) or self._display_pixmap is None:
+            self._display_pixmap = self._to_pixmap(frame_bgr)
         self.update()
         if emit_signal:
             self.image_loaded.emit(self.camera_id)
+
+    def set_trigger_preview_mode(self, enabled: bool):
+        self._trigger_preview_mode = bool(enabled)
+        if not enabled:
+            self._live_preview_pixmap = None
+            if self.original_image is not None:
+                self._display_pixmap = self._to_pixmap(self.original_image)
+        else:
+            if self.original_image is not None:
+                self._live_preview_pixmap = self._to_pixmap(self.original_image)
+                if self._display_pixmap is None:
+                    self._display_pixmap = self._live_preview_pixmap
+        self.update()
+
+    def set_trigger_live_preview(self, frame_bgr: np.ndarray):
+        if frame_bgr is None:
+            return
+        import time
+        now = time.perf_counter()
+        if self._last_pip_frame_time is not None:
+            dt = now - self._last_pip_frame_time
+            if dt > 0:
+                self._pip_fps = 0.9 * self._pip_fps + 0.1 * (1.0 / dt) if self._pip_fps > 0 else 1.0 / dt
+        self._last_pip_frame_time = now
+        frame_bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
+        self._live_preview_pixmap = self._to_pixmap(frame_bgr)
+        self.update()
 
     def set_overlay(self, overlay_bgr: np.ndarray):
         """Replace displayed image with a pipeline result overlay."""
@@ -204,6 +249,11 @@ class CameraPanel(QWidget):
 
         if self._display_pixmap:
             painter.drawPixmap(0, 0, self._display_pixmap)
+            # Draw FPS overlay (main preview)
+            fps_text = f"FPS: {self._fps:.1f}" if self._fps > 0 else "FPS: --"
+            painter.setPen(QColor("#33ddaa"))
+            painter.setFont(QFont("Helvetica Neue", 10, QFont.Bold))
+            painter.drawText(10, 24, fps_text)
         else:
             # Placeholder
             painter.fillRect(self.rect(), QColor("#12121f"))
@@ -260,6 +310,29 @@ class CameraPanel(QWidget):
             fill = QColor(color.red(), color.green(), color.blue(), 30)
             painter.setBrush(QBrush(fill))
             painter.drawRect(self._roi_live)
+
+        if self._trigger_preview_mode and self._live_preview_pixmap is not None:
+            pip_w = 200
+            pip_h = 150
+            pip_x = 8
+            pip_y = 8
+            painter.setPen(QPen(QColor("#33ddaa"), 2, Qt.SolidLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(pip_x - 2, pip_y - 2, pip_w + 4, pip_h + 4)
+            painter.drawPixmap(
+                pip_x,
+                pip_y,
+                self._live_preview_pixmap.scaled(
+                    pip_w, pip_h, Qt.KeepAspectRatio, Qt.SmoothTransformation
+                ),
+            )
+            # Draw FPS overlay for PiP
+            pip_fps_text = f"FPS: {self._pip_fps:.1f}" if self._pip_fps > 0 else "FPS: --"
+            painter.setPen(QColor("#33ddaa"))
+            painter.setFont(QFont("Helvetica Neue", 9, QFont.Bold))
+            painter.drawText(pip_x + 8, pip_y + pip_h - 10, pip_fps_text)
+            painter.setFont(QFont("Helvetica Neue", 8, QFont.Bold))
+            painter.drawText(pip_x + 6, pip_y + 14, "LIVE")
 
         painter.end()
 
