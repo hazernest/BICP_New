@@ -11,8 +11,8 @@ DISPLAY_W = 640    # display widget size (matches PROC, 4:3, fits two panels in 
 DISPLAY_H = 480
 
 ROI_COLORS = [
-    QColor("#00ff88"),   # ROI 1 — green
-    QColor("#ff8c00"),   # ROI 2 — orange
+    QColor("#cccccc"),   # ROI 1 — light gray
+    QColor("#777777"),   # ROI 2 — mid gray
 ]
 ROI_LABELS = ["ROI 1", "ROI 2"]
 
@@ -47,6 +47,7 @@ class CameraPanel(QWidget):
         self._fps = 0.0
         self._last_pip_frame_time = None
         self._pip_fps = 0.0
+        self._show_fps = True   # set False during auto-inspect to hide counter
 
         # ROI state
         self.rois = [None, None]        # confirmed QRect[2]
@@ -89,6 +90,8 @@ class CameraPanel(QWidget):
     def _load_image(self, path: str):
         img = cv2.imread(path)
         if img is None:
+            self._source_status = f"Could not load: {path.split('/')[-1]}"
+            self.update()
             return
         self.set_frame(img, reset_rois=True, emit_signal=True)
 
@@ -167,6 +170,11 @@ class CameraPanel(QWidget):
         self.roi_angles = [0.0, 0.0]
         if self.original_image is not None:
             self._display_pixmap = self._to_pixmap(self.original_image)
+        self.update()
+
+    def set_fps_visible(self, visible: bool) -> None:
+        """Show or hide the FPS counter overlay (e.g. hide during auto-inspect)."""
+        self._show_fps = visible
         self.update()
 
     def start_roi_drawing(self, roi_index: int):
@@ -249,14 +257,15 @@ class CameraPanel(QWidget):
 
         if self._display_pixmap:
             painter.drawPixmap(0, 0, self._display_pixmap)
-            # Draw FPS overlay (main preview)
-            fps_text = f"FPS: {self._fps:.1f}" if self._fps > 0 else "FPS: --"
-            painter.setPen(QColor("#33ddaa"))
-            painter.setFont(QFont("Helvetica Neue", 10, QFont.Bold))
-            painter.drawText(10, 24, fps_text)
+            # Draw FPS overlay (main preview) — hidden during auto-inspect
+            if self._show_fps:
+                fps_text = f"FPS: {self._fps:.1f}" if self._fps > 0 else "FPS: --"
+                painter.setPen(QColor("#aaaaaa"))
+                painter.setFont(QFont("Helvetica Neue", 10, QFont.Bold))
+                painter.drawText(10, 24, fps_text)
         else:
             # Placeholder
-            painter.fillRect(self.rect(), QColor("#12121f"))
+            painter.fillRect(self.rect(), QColor("#121212"))
             pen = QPen(QColor("#444"), 2, Qt.DashLine)
             painter.setPen(pen)
             painter.drawRect(self.rect().adjusted(4, 4, -4, -4))
@@ -291,7 +300,7 @@ class CameraPanel(QWidget):
                     painter.drawRect(int(-dc_w / 2), int(-dc_h / 2), int(dc_w), int(dc_h))
                     tag_rect = QRect(int(-dc_w / 2), int(-dc_h / 2), 36, 16)
                     painter.fillRect(tag_rect, QBrush(color))
-                    painter.setPen(QColor("#1e1e2e"))
+                    painter.setPen(QColor("#111111"))
                     painter.drawText(tag_rect, Qt.AlignCenter, ROI_LABELS[idx])
                     painter.restore()
                 else:
@@ -299,7 +308,7 @@ class CameraPanel(QWidget):
                     painter.drawRect(dr)
                     tag_rect = QRect(dr.x(), dr.y(), 36, 16)
                     painter.fillRect(tag_rect, QBrush(color))
-                    painter.setPen(QColor("#1e1e2e"))
+                    painter.setPen(QColor("#111111"))
                     painter.drawText(tag_rect, Qt.AlignCenter, ROI_LABELS[idx])
 
         # Draw live ROI being drawn (already in display space)
@@ -316,7 +325,7 @@ class CameraPanel(QWidget):
             pip_h = 150
             pip_x = 8
             pip_y = 8
-            painter.setPen(QPen(QColor("#33ddaa"), 2, Qt.SolidLine))
+            painter.setPen(QPen(QColor("#888888"), 2, Qt.SolidLine))
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(pip_x - 2, pip_y - 2, pip_w + 4, pip_h + 4)
             painter.drawPixmap(
@@ -328,7 +337,7 @@ class CameraPanel(QWidget):
             )
             # Draw FPS overlay for PiP
             pip_fps_text = f"FPS: {self._pip_fps:.1f}" if self._pip_fps > 0 else "FPS: --"
-            painter.setPen(QColor("#33ddaa"))
+            painter.setPen(QColor("#aaaaaa"))
             painter.setFont(QFont("Helvetica Neue", 9, QFont.Bold))
             painter.drawText(pip_x + 8, pip_y + pip_h - 10, pip_fps_text)
             painter.setFont(QFont("Helvetica Neue", 8, QFont.Bold))

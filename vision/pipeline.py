@@ -680,7 +680,7 @@ class VisionPipeline:
             verdict_str = "FAIL" if is_fail else "PASS"
             _put(overlay, f"EfficientAD  {verdict_str}",
                  (x1 + 4, y1 + 16), border, scale=0.40)
-            _put(overlay, f"score {score:.3f}  thr {threshold:.2f}",
+            _put(overlay, f"quality {score * 100:.1f}%  thr {threshold * 100:.0f}%",
                  (x1 + 4, y1 + 30), (200, 200, 200), scale=0.36)
             verdicts.append(is_fail)
 
@@ -747,6 +747,112 @@ class VisionPipeline:
         msg = (f"MIAD: Not implemented — {n_refs} reference image(s) in bank."
                if n_refs else "MIAD: Not implemented — no reference images loaded.")
         return overlay, msg, abs_rois
+
+    # ──────────────────────────────────────────────────────────────────
+    # Inspect mode — AnomalyDINO (DINOv2 kNN memory bank)
+    # ──────────────────────────────────────────────────────────────────
+
+    def inspect_anomalydino(
+        self,
+        img: np.ndarray,
+        rois: list,
+        engine=None,
+        threshold: float = 0.5,
+    ) -> Tuple[Optional[np.ndarray], str, list]:
+        """AnomalyDINO: DINOv2 patch feature kNN anomaly detection.
+
+        Parameters
+        ----------
+        engine    : AnomalyDINOEngine owned by MIADTab.
+                    When None or untrained a placeholder overlay is shown.
+        threshold : normalised quality cutoff [0, 1].
+        """
+        if img is None or img.size == 0:
+            return None, "No image loaded.", [None, None]
+
+        overlay   = img.copy()
+        abs_rois: list = [None, None]
+        verdicts: list = []
+        has_engine = engine is not None
+        is_trained = bool(has_engine and getattr(engine, "trained", False))
+
+        h_img, w_img = img.shape[:2]
+        roi_items: list = []
+        for idx, r in enumerate(rois):
+            if r is None:
+                continue
+            roi_items.append((idx, r.x(), r.y(), r.width(), r.height()))
+
+        using_full_frame = False
+        if not roi_items:
+            roi_items.append((None, 0, 0, w_img, h_img))
+            using_full_frame = True
+
+        for idx, x1, y1, w, h in roi_items:
+            cx = x1 + w / 2.0
+            cy = y1 + h / 2.0
+            if idx is not None:
+                abs_rois[idx] = (cx, cy, float(w), float(h), 0.0)
+            x2, y2 = x1 + w, y1 + h
+
+            # ── engine not ready → placeholder ──────────────────────
+            if not is_trained:
+                cv2.rectangle(overlay, (x1, y1), (x2, y2), (255, 170, 0), 2)
+                roi_area = overlay[y1:y2, x1:x2]
+                tint = np.zeros_like(roi_area)
+                tint[:] = (180, 110, 0)
+                cv2.addWeighted(tint, 0.25, roi_area, 0.75, 0, dst=roi_area)
+                _put(overlay, "AnomalyDINO",
+                     (x1 + 4, y1 + 16), (255, 200, 0), scale=0.42)
+                hint = ("No memory bank — add images & build"
+                        if not using_full_frame
+                        else "No memory bank — full-frame mode")
+                _put(overlay, hint,
+                     (x1 + 4, y1 + 30), (230, 180, 0), scale=0.36)
+                verdicts.append(None)
+                continue
+
+            # ── run inference ────────────────────────────────────────
+            crop = img[y1:y2, x1:x2]
+            if crop.size == 0:
+                verdicts.append(None)
+                continue
+
+            try:
+                amap, score, is_fail = engine.predict(crop, threshold=threshold)
+            except Exception as exc:
+                _put(overlay, f"DINOv2 err: {exc}",
+                     (x1 + 4, y1 + 16), (0, 0, 220), scale=0.36)
+                verdicts.append(None)
+                continue
+
+            # ── heatmap overlay ──────────────────────────────────────
+            heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
+            heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
+            roi_area = overlay[y1:y2, x1:x2]
+            cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+
+            border = _COL_FAIL if is_fail else _COL_PASS
+            cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)
+            verdict_str = "FAIL" if is_fail else "PASS"
+            _put(overlay, f"AnomalyDINO  {verdict_str}",
+                 (x1 + 4, y1 + 16), border, scale=0.40)
+            _put(overlay, f"quality {score * 100:.1f}%  thr {threshold * 100:.0f}%",
+                 (x1 + 4, y1 + 30), (200, 200, 200), scale=0.36)
+            verdicts.append(is_fail)
+
+        # ── overall status ───────────────────────────────────────────
+        active = [v for v in verdicts if v is not None]
+        if not is_trained:
+            status = "AnomalyDINO: no memory bank — add good images and build."
+        elif not active:
+            status = "AnomalyDINO: no valid ROI prediction (check ROI bounds/image)."
+        elif any(active):
+            status = "AnomalyDINO: FAIL — anomaly detected."
+        else:
+            status = "AnomalyDINO: PASS — no anomaly detected."
+
+        return overlay, status, abs_rois
 
     # ──────────────────────────────────────────────────────────────────
     # Preview helpers (for UI configuration panels)

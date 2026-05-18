@@ -1,5 +1,5 @@
 import time
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 import cv2
 import numpy as np
@@ -19,14 +19,29 @@ except (ImportError, RuntimeError, OSError) as exc:
     _AD_ENGINE_OK = False
     _AD_ENGINE_ERR = str(exc)
 
+_DINO_ENGINE_ERR: str | None = None
+try:
+    from vision.anomalydino_engine import (
+        AnomalyDINOEngine as _AnomalyDINOEngine,
+        dino_available as _dino_available,
+        dino_import_error as _dino_import_error,
+    )
+    _DINO_ENGINE_OK = bool(_dino_available())
+    _DINO_ENGINE_ERR = _dino_import_error()
+except (ImportError, RuntimeError, OSError) as exc:
+    _AnomalyDINOEngine = None  # type: ignore[assignment,misc]
+    _DINO_ENGINE_OK = False
+    _DINO_ENGINE_ERR = str(exc)
+
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QTabWidget,
     QPushButton, QLabel, QGroupBox, QScrollArea, QSlider, QCheckBox, QFrame,
     QListWidget, QListWidgetItem, QInputDialog, QMessageBox, QSizePolicy,
     QRadioButton, QButtonGroup, QProgressBar, QFileDialog, QComboBox,
 )
-from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread, QSize
+from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread, QSize, QEvent, QTimer
 from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor, QIcon
+import random
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -62,7 +77,7 @@ class DirectionToggle(QWidget):
     """
     changed = pyqtSignal(str)
 
-    _ACTIVE   = "background:#4a9eff; color:#ffffff; font-size:11px; font-weight:bold; border-radius:3px; padding:2px 6px;"
+    _ACTIVE   = "background:#888888; color:#ffffff; font-size:11px; font-weight:bold; border-radius:3px; padding:2px 6px;"
     _INACTIVE = "background:#2a2a2a; color:#888888; font-size:11px; border-radius:3px; padding:2px 6px;"
 
     def __init__(self, opt_a: str, opt_b: str, default: str = None, parent=None):
@@ -469,7 +484,7 @@ class RoiTab(QWidget):
         learn_inner.addWidget(self.learn_no_wire_btn)
 
         self._learn_status = QLabel("No-wire template: NOT SET")
-        self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+        self._learn_status.setStyleSheet("color: #888888; font-size: 10px; padding: 2px;")
         self._learn_status.setWordWrap(True)
         learn_inner.addWidget(self._learn_status)
 
@@ -670,7 +685,7 @@ class RoiTab(QWidget):
         learned = self.pipeline.roi_no_wire_learned[self.roi_index]
         if learned:
             self._learn_status.setText("No-wire template: SET  \u2713")
-            self._learn_status.setStyleSheet("color: #44aa44; font-size: 10px; padding: 2px;")
+            self._learn_status.setStyleSheet("color: #bbbbbb; font-size: 10px; padding: 2px;")
             # Populate histogram with the template's grayscale distribution
             tmpl_gray = self.pipeline._roi_no_wire_template[self.roi_index]
             if tmpl_gray is not None:
@@ -680,7 +695,7 @@ class RoiTab(QWidget):
             self._update_template_preview()
         else:
             self._learn_status.setText(f"No-wire template: NOT SET — {msg}")
-            self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+            self._learn_status.setStyleSheet("color: #888888; font-size: 10px; padding: 2px;")
 
     def _on_wire_bounds_changed(self, _=None):
         lower = self.sl_wire_lower.value()
@@ -786,10 +801,10 @@ class RoiTab(QWidget):
         learned = self.pipeline.roi_no_wire_learned[self.roi_index]
         if learned:
             self._learn_status.setText("No-wire template: SET  ✓")
-            self._learn_status.setStyleSheet("color: #44aa44; font-size: 10px; padding: 2px;")
+            self._learn_status.setStyleSheet("color: #bbbbbb; font-size: 10px; padding: 2px;")
         else:
             self._learn_status.setText("No-wire template: NOT SET")
-            self._learn_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
+            self._learn_status.setStyleSheet("color: #888888; font-size: 10px; padding: 2px;")
         self._update_baseline_status()
         # Refresh current preview so baseline lines stay in sync
         self._on_update_current_preview()
@@ -1336,34 +1351,258 @@ class InspectionTab(QWidget):
 # AD sub-tabs — background training worker
 # ──────────────────────────────────────────────────────────────────────
 
-class _TrainWorker(QThread):
-    """Run EfficientADEngine.train() off the UI thread."""
-    progress = pyqtSignal(int, int)    # (epoch_done, total)
-    finished = pyqtSignal(bool, str)   # (success, message)
+class _DropBankWidget(QListWidget):
+    """QListWidget that accepts multi-file image drops directly onto its gallery area.
 
-    def __init__(self, engine, crops, n_epochs, parent=None):
+    QListWidget uses an internal viewport sub-widget for rendering; OS drag events
+    land on the viewport, not the outer frame. We install an event filter on the
+    viewport so file drops are intercepted at the right level.
+    """
+
+    images_dropped = pyqtSignal(list)   # list[str] of local file paths
+
+    _IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp'}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.viewport().installEventFilter(self)
+
+    # ── event filter on viewport ──────────────────────────────────────
+
+    def eventFilter(self, obj, event):
+        if obj is self.viewport():
+            t = event.type()
+            if t == QEvent.DragEnter:
+                if self._has_images(event.mimeData()):
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
+                return True
+            if t == QEvent.DragMove:
+                if self._has_images(event.mimeData()):
+                    event.acceptProposedAction()
+                else:
+                    event.ignore()
+                return True
+            if t == QEvent.Drop:
+                paths = self._image_paths(event.mimeData())
+                if paths:
+                    event.acceptProposedAction()
+                    self.images_dropped.emit(paths)
+                else:
+                    event.ignore()
+                return True
+        return super().eventFilter(obj, event)
+
+    # ── helpers ───────────────────────────────────────────────────────
+
+    def _has_images(self, mime) -> bool:
+        return mime.hasUrls() and any(
+            Path(u.toLocalFile()).suffix.lower() in self._IMAGE_EXTS
+            for u in mime.urls() if u.isLocalFile()
+        )
+
+    def _image_paths(self, mime) -> list:
+        return [
+            u.toLocalFile() for u in mime.urls()
+            if u.isLocalFile()
+            and Path(u.toLocalFile()).suffix.lower() in self._IMAGE_EXTS
+        ]
+
+
+class _ContinuousTrainWorker(QThread):
+    """Run EfficientADEngine.train_continuous() off the UI thread."""
+
+    # epoch, accuracy, best_accuracy, best_epoch, overlay_bgr, ok_quality, ng_quality, ok_pass_count
+    epoch_done = pyqtSignal(int, float, float, int, object, float, float, int)
+    # success, message, best_state_dict, best_accuracy, best_epoch
+    finished   = pyqtSignal(bool, str, object, float, int)
+
+    def __init__(self, engine, crops, ng_crops=None, parent=None):
         super().__init__(parent)
         self._engine   = engine
         self._crops    = crops
-        self._n_epochs = n_epochs
+        self._ng_crops = ng_crops or []
+        self._stop     = False
+
+    def request_stop(self) -> None:
+        self._stop = True
 
     def run(self):
         try:
             self._engine.clear_crops()
             for c in self._crops:
                 self._engine.add_crop(c)
-            self._engine.train(
-                n_epochs=self._n_epochs,
-                progress_cb=lambda e, t: self.progress.emit(e, t),
+            best_state, best_acc, best_epoch = self._engine.train_continuous(
+                stop_flag=lambda: self._stop,
+                epoch_cb=lambda ep, acc, bacc, bep, ov, okq, ngq, okp:
+                    self.epoch_done.emit(ep, acc, bacc, bep, ov, okq, ngq, okp),
+                ng_crops=self._ng_crops if self._ng_crops else None,
             )
-            self.finished.emit(
-                True,
-                f"Trained: {len(self._crops)} crops × "
-                f"{self._n_epochs} epochs "
-                f"[{self._engine.device_name}]",
+            label = "Separation" if self._ng_crops else "Quality"
+            msg = (
+                f"Best {label}: {best_acc * 100:.1f}%  @  epoch {best_epoch}  "
+                f"[{self._engine.device_name}]"
             )
+            self.finished.emit(True, msg, best_state, best_acc, best_epoch)
         except Exception as exc:
-            self.finished.emit(False, f"Training error: {exc}")
+            self.finished.emit(False, f"Training error: {exc}", None, 0.0, 0)
+
+
+# ── Auto-inspect worker ───────────────────────────────────────────────────
+
+class _AutoInspectWorker(QThread):
+    """Continuously picks random images from the OK/NG bank and runs predict().
+
+    Selection: 90% from OK bank, 10% from NG bank (when NG images exist).
+    Emits one signal per inspection, then sleeps briefly before the next.
+    """
+
+    # raw_bgr, overlay_bgr, quality, is_fail, source_label ("OK" | "NG")
+    result_ready = pyqtSignal(object, object, float, bool, str)
+    finished     = pyqtSignal(int, int, int)   # total, pass_count, fail_count
+
+    _INTERVAL_MS = 250   # pause between inspections (ms)
+
+    def __init__(self, engine, ok_samples, ng_samples, threshold, parent=None):
+        super().__init__(parent)
+        self._engine    = engine
+        self._ok           = ok_samples        # list of BGR ndarrays
+        self._ng           = ng_samples        # list of BGR ndarrays (may be empty)
+        self._threshold    = threshold
+        self._stop         = False
+        self._force_source = "normal"   # 'normal' | 'ok' | 'ng'
+
+    def request_stop(self) -> None:
+        self._stop = True
+
+    def set_force_source(self, mode: str) -> None:
+        """Override image selection: 'normal' = default mix, 'ok' = OK-only, 'ng' = NG-only."""
+        self._force_source = mode
+
+    def run(self):
+        import time
+        total = pass_count = fail_count = 0
+        while not self._stop:
+            # pick source according to current force mode
+            if self._force_source == "ng" and self._ng:
+                img   = random.choice(self._ng).copy()
+                label = "NG"
+            elif self._force_source == "ok" or not (self._ng and random.random() < 0.10):
+                img   = random.choice(self._ok).copy()
+                label = "OK"
+            else:
+                img   = random.choice(self._ng).copy()
+                label = "NG"
+            try:
+                t0 = time.perf_counter()
+                amap, quality, is_fail = self._engine.predict(img, self._threshold)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                # Heatmap overlay blended over the source image
+                colored = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
+                overlay = cv2.addWeighted(img, 0.55, colored, 0.45, 0)
+                # Result badge (top-left)
+                badge_color = (0, 60, 220) if is_fail else (0, 180, 60)
+                result_text = f"[{label}]  {quality * 100:.1f}%  {'FAIL' if is_fail else 'PASS'}"
+                cv2.putText(overlay, result_text, (8, 28),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, badge_color, 2,
+                            cv2.LINE_AA)
+                # Inspection time (bottom-right) — reuse shared helper
+                _draw_inspection_time(overlay, elapsed_ms)
+                total      += 1
+                pass_count += 0 if is_fail else 1
+                fail_count += 1 if is_fail else 0
+                self.result_ready.emit(img, overlay, quality, is_fail, label)
+            except Exception:
+                pass
+            time.sleep(self._INTERVAL_MS / 1000.0)
+        self.finished.emit(total, pass_count, fail_count)
+
+
+# ── Accuracy plot widget ───────────────────────────────────────────────────
+
+class _AccuracyPlot(QWidget):
+    """Live accuracy line chart drawn with QPainter."""
+
+    _MAX_POINTS = 500   # keep only the most recent N points for performance
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._qualities:      list  = []
+        self._best_quality:   float = 0.0   # higher is better
+        self._deviation:      float = 0.05
+        self.setMinimumHeight(90)
+        self.setStyleSheet("background: #121212; border-radius: 4px;")
+
+    def append(self, quality: float, best_quality: float) -> None:
+        self._qualities.append(quality)
+        if len(self._qualities) > self._MAX_POINTS:
+            self._qualities.pop(0)
+        self._best_quality = best_quality
+        self.update()
+
+    def clear(self) -> None:
+        self._qualities.clear()
+        self._best_quality = 0.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        pad_l, pad_r, pad_t, pad_b = 6, 6, 6, 6
+
+        # Background
+        painter.fillRect(0, 0, w, h, QColor("#121212"))
+
+        n = len(self._qualities)
+        if n == 0:
+            painter.setPen(QColor("#444444"))
+            painter.drawText(
+                0, 0, w, h, Qt.AlignCenter, "No data yet"
+            )
+            painter.end()
+            return
+
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+
+        def x_pos(i: int) -> float:
+            return pad_l + (i / max(n - 1, 1)) * plot_w
+
+        def y_pos(v: float) -> float:
+            return h - pad_b - max(0.0, min(1.0, v)) * plot_h
+
+        # Deviation-stop zone (below best × (1 − δ)) — quality dropped too far from best
+        stop_line = self._best_quality * (1.0 - self._deviation)
+        y_stop = y_pos(stop_line)
+        stop_rect_top = int(y_stop)
+        stop_rect_h   = int(h - pad_b - y_stop)
+        if stop_rect_h > 0:
+            painter.fillRect(
+                pad_l, stop_rect_top, plot_w, stop_rect_h,
+                QColor(100, 20, 20, 80),
+            )
+
+        # Best-quality dashed line (higher = better, closer to top)
+        if self._best_quality > 0:
+            y_best = y_pos(self._best_quality)
+            pen = QPen(QColor("#aaaaaa"), 1, Qt.DashLine)
+            painter.setPen(pen)
+            painter.drawLine(pad_l, int(y_best), w - pad_r, int(y_best))
+
+        # Quality curve
+        pen = QPen(QColor("#cccccc"), 1.5)
+        painter.setPen(pen)
+        for i in range(1, n):
+            painter.drawLine(
+                int(x_pos(i - 1)), int(y_pos(self._qualities[i - 1])),
+                int(x_pos(i)),     int(y_pos(self._qualities[i])),
+            )
+
+        painter.end()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1371,9 +1610,11 @@ class _TrainWorker(QThread):
 class SIADTab(QWidget):
     """EfficientAD student-teacher anomaly detection tab (AD sub-tab)."""
 
-    _SS_OK  = "color: #44bb44; font-size: 10px; padding: 2px;"
-    _SS_BAD = "color: #884444; font-size: 10px; padding: 2px;"
-    _SS_MID = "color: #bbaa44; font-size: 10px; padding: 2px;"
+    _SS_OK  = "color: #dddddd; font-size: 10px; padding: 2px;"
+    _SS_BAD = "color: #888888; font-size: 10px; padding: 2px;"
+    _SS_MID = "color: #aaaaaa; font-size: 10px; padding: 2px;"
+
+    operator_mode_requested = pyqtSignal()
 
     def __init__(self, camera_panel, camera_id: int,
                  pipeline: VisionPipeline, parent=None):
@@ -1381,8 +1622,10 @@ class SIADTab(QWidget):
         self.camera_panel = camera_panel
         self.camera_id    = camera_id
         self.pipeline     = pipeline
-        self._samples: list = []          # BGR ndarray crops for training
-        self._worker = None               # _TrainWorker | None
+        self._samples:    list = []    # OK (good) BGR crops for training
+        self._ng_samples: list = []    # NG (defective) BGR crops for validation
+        self._worker      = None       # _ContinuousTrainWorker | None
+        self._auto_worker = None       # _AutoInspectWorker | None
         self._model_dir = Path(__file__).resolve().parents[1] / "models" / "efficientad"
         self._model_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1425,7 +1668,7 @@ class SIADTab(QWidget):
             warn = QLabel(
                 warn_text
             )
-            warn.setStyleSheet("color: #cc6622; font-size: 10px; padding: 4px;")
+            warn.setStyleSheet("color: #aaaaaa; font-size: 10px; padding: 4px;")
             warn.setWordWrap(True)
             layout.addWidget(warn)
 
@@ -1448,37 +1691,109 @@ class SIADTab(QWidget):
         self._sample_count_lbl = QLabel("Good images: 0")
         self._sample_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
         rg.addWidget(self._sample_count_lbl)
-        add_btn = QPushButton("Add Current Frame / ROI Crops")
+        # Thumbnail gallery — one cell per stored reference crop
+        self._bank_list = _DropBankWidget()
+        self._bank_list.setViewMode(QListWidget.IconMode)
+        self._bank_list.setIconSize(QSize(80, 60))
+        self._bank_list.setFixedHeight(140)
+        self._bank_list.setResizeMode(QListWidget.Adjust)
+        self._bank_list.setMovement(QListWidget.Static)
+        self._bank_list.setStyleSheet(
+            "QListWidget { background: #1a1a1a; border: 1px solid #333333; }"
+            "QListWidget::item { color: #aaaaaa; font-size: 9px; }"
+        )
+        self._bank_list.images_dropped.connect(self._on_ok_bank_drop)
+        rg.addWidget(self._bank_list)
+        ok_btn_row = QHBoxLayout()
+        add_btn = QPushButton("Add OK Image")
         add_btn.setMinimumHeight(28)
         add_btn.clicked.connect(self._on_add_sample)
         add_btn.setEnabled(self._engine is not None)
-        rg.addWidget(add_btn)
-        clr_btn = QPushButton("Clear Reference Bank")
+        ok_btn_row.addWidget(add_btn)
+        imp_ok_btn = QPushButton("📂  Import OK Images")
+        imp_ok_btn.setMinimumHeight(28)
+        imp_ok_btn.setToolTip("Select multiple image files to add to the OK bank.")
+        imp_ok_btn.clicked.connect(self._on_import_ok)
+        imp_ok_btn.setEnabled(self._engine is not None)
+        ok_btn_row.addWidget(imp_ok_btn)
+        clr_btn = QPushButton("Clear OK Bank")
         clr_btn.setMinimumHeight(28)
         clr_btn.clicked.connect(self._on_clear_samples)
         clr_btn.setEnabled(self._engine is not None)
-        rg.addWidget(clr_btn)
+        ok_btn_row.addWidget(clr_btn)
+        rg.addLayout(ok_btn_row)
         layout.addWidget(ref_grp)
+
+        # ── NG Image Bank ──
+        ng_grp = QGroupBox("NG Image Bank  (validation only — not used for training)")
+        ngg = QVBoxLayout(ng_grp)
+        ngg.setContentsMargins(8, 8, 8, 8); ngg.setSpacing(5)
+        ng_hint = QLabel(
+            "Add defective images here. They are NOT used during training "
+            "— only for computing the OK/NG separation score per epoch."
+        )
+        ng_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        ng_hint.setWordWrap(True)
+        ngg.addWidget(ng_hint)
+        self._ng_sample_count_lbl = QLabel("NG images: 0")
+        self._ng_sample_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        ngg.addWidget(self._ng_sample_count_lbl)
+        self._ng_bank_list = _DropBankWidget()
+        self._ng_bank_list.setViewMode(QListWidget.IconMode)
+        self._ng_bank_list.setIconSize(QSize(80, 60))
+        self._ng_bank_list.setFixedHeight(100)
+        self._ng_bank_list.setResizeMode(QListWidget.Adjust)
+        self._ng_bank_list.setMovement(QListWidget.Static)
+        self._ng_bank_list.setStyleSheet(
+            "QListWidget { background: #1e1e1e; border: 1px solid #333333; }"
+            "QListWidget::item { color: #aaaaaa; font-size: 9px; }"
+        )
+        self._ng_bank_list.images_dropped.connect(self._on_ng_bank_drop)
+        ngg.addWidget(self._ng_bank_list)
+        ng_btn_row = QHBoxLayout()
+        add_ng_btn = QPushButton("Add NG Image")
+        add_ng_btn.setMinimumHeight(28)
+        add_ng_btn.setStyleSheet("color: #aaaaaa;")
+        add_ng_btn.clicked.connect(self._on_add_ng_sample)
+        add_ng_btn.setEnabled(self._engine is not None)
+        ng_btn_row.addWidget(add_ng_btn)
+        imp_ng_btn = QPushButton("📂  Import NG Images")
+        imp_ng_btn.setMinimumHeight(28)
+        imp_ng_btn.setStyleSheet("color: #aaaaaa;")
+        imp_ng_btn.setToolTip("Select multiple defective image files to add to the NG bank.")
+        imp_ng_btn.clicked.connect(self._on_import_ng)
+        imp_ng_btn.setEnabled(self._engine is not None)
+        ng_btn_row.addWidget(imp_ng_btn)
+        clr_ng_btn = QPushButton("Clear NG Bank")
+        clr_ng_btn.setMinimumHeight(28)
+        clr_ng_btn.clicked.connect(self._on_clear_ng_samples)
+        clr_ng_btn.setEnabled(self._engine is not None)
+        ng_btn_row.addWidget(clr_ng_btn)
+        ngg.addLayout(ng_btn_row)
+        layout.addWidget(ng_grp)
 
         # ── Training ──
         train_grp = QGroupBox("Training")
         tng = QVBoxLayout(train_grp)
         tng.setContentsMargins(8, 8, 8, 8); tng.setSpacing(5)
-        self._sl_epochs = LabeledSlider("Epochs", 10, 200, 50)
-        self._sl_epochs.setToolTip(
-            "Number of training epochs (more \u2192 better fit, slower).")
-        tng.addWidget(self._sl_epochs)
+        self._epoch_lbl = QLabel("Epoch: —  |  Accuracy: —  |  Best: —")
+        self._epoch_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        tng.addWidget(self._epoch_lbl)
+        self._plot = _AccuracyPlot()
+        tng.addWidget(self._plot)
+        train_btn_row = QHBoxLayout()
         self._train_btn = QPushButton("\u25b6  Train EfficientAD")
         self._train_btn.setMinimumHeight(32)
         self._train_btn.clicked.connect(self._on_train)
         self._train_btn.setEnabled(False)
-        tng.addWidget(self._train_btn)
-        self._progress = QProgressBar()
-        self._progress.setRange(0, 100)
-        self._progress.setValue(0)
-        self._progress.setVisible(False)
-        self._progress.setFixedHeight(14)
-        tng.addWidget(self._progress)
+        train_btn_row.addWidget(self._train_btn)
+        self._stop_btn = QPushButton("\u25a0  Early Stop")
+        self._stop_btn.setMinimumHeight(32)
+        self._stop_btn.setStyleSheet("color: #aaaaaa;")
+        self._stop_btn.clicked.connect(self._on_early_stop)
+        self._stop_btn.setVisible(False)
+        train_btn_row.addWidget(self._stop_btn)
+        tng.addLayout(train_btn_row)
         self._train_status = QLabel("Status: not trained")
         self._train_status.setStyleSheet(self._SS_BAD)
         self._train_status.setWordWrap(True)
@@ -1490,7 +1805,7 @@ class SIADTab(QWidget):
         pg = QVBoxLayout(persist_grp)
         pg.setContentsMargins(8, 8, 8, 8); pg.setSpacing(6)
         model_hint = QLabel(
-            "Trained models are auto-saved with today's date. "
+            "Trained models are auto-saved with date and time. "
             "Select a model below to use it."
         )
         model_hint.setStyleSheet("color: #777777; font-size: 10px;")
@@ -1509,7 +1824,7 @@ class SIADTab(QWidget):
         ig.setContentsMargins(8, 8, 8, 8); ig.setSpacing(5)
         self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
         self.sl_threshold.setToolTip(
-            "Anomaly score below this value is FAIL (0\u2013100 maps to 0.00\u20131.00).")
+            "Quality score above threshold = PASS, below = FAIL (0–100 maps to 0.00–1.00).")
         ig.addWidget(self.sl_threshold)
         self.run_btn = QPushButton("\ud83d\udd0d  Run EfficientAD Inspection")
         self.run_btn.setObjectName("inspect_btn")
@@ -1517,6 +1832,28 @@ class SIADTab(QWidget):
         self.run_btn.clicked.connect(self._on_run)
         self.run_btn.setEnabled(False)
         ig.addWidget(self.run_btn)
+        self._auto_btn = QPushButton("\u27f3  Auto Inspect")
+        self._auto_btn.setMinimumHeight(30)
+        self._auto_btn.setCheckable(True)
+        self._auto_btn.setStyleSheet(
+            "QPushButton:checked { background: #333333; color: #cccccc; "
+            "border: 1px solid #666666; }"
+        )
+        self._auto_btn.clicked.connect(self._on_auto_inspect_toggle)
+        self._auto_btn.setEnabled(False)
+        ig.addWidget(self._auto_btn)
+
+        self._operator_btn = QPushButton("\U0001f5a5  Operator Mode")
+        self._operator_btn.setMinimumHeight(30)
+        self._operator_btn.setStyleSheet(
+            "QPushButton { background: #1e1e1e; color: #aaaaaa;"
+            " border: 1px solid #444444; border-radius: 3px; }"
+            "QPushButton:hover { background: #2a2a2a; }"
+        )
+        self._operator_btn.clicked.connect(self._on_operator_mode)
+        self._operator_btn.setEnabled(False)
+        ig.addWidget(self._operator_btn)
+
         layout.addWidget(infer_grp)
 
         self.status_label = QLabel("Ready.")
@@ -1527,35 +1864,77 @@ class SIADTab(QWidget):
         layout.addStretch()
         self._refresh_model_list()
 
+        # Show status when image is loaded on this camera's canvas
+        camera_panel.image_loaded.connect(self._on_camera_image_loaded)
+
     # ── helpers ──
 
     def _refresh_ui(self):
         """Sync button states and labels with current engine state."""
         if self._engine is None:
             return
-        n = len(self._samples)
+        n    = len(self._samples)
+        n_ng = len(self._ng_samples)
         min_n = self._engine.MIN_IMAGES
         self._sample_count_lbl.setText(f"Good images: {n}")
-        can_train = (n >= min_n) and (self._worker is None)
+        self._ng_sample_count_lbl.setText(f"NG images: {n_ng}")
+        training = self._worker is not None
+        can_train = (n >= min_n) and not training
         self._train_btn.setEnabled(can_train)
-        if not can_train and n < min_n:
+        self._train_btn.setVisible(not training)
+        self._stop_btn.setVisible(training)
+        if not can_train and n < min_n and not training:
             self._train_btn.setToolTip(f"Need \u2265 {min_n} images (have {n}).")
         if self._engine.trained:
             self._train_status.setText(
-                f"Trained: {self._engine.n_crops_trained} crops \u00d7 "
-                f"{self._engine.n_epochs_done} epochs  "
+                f"Trained: {self._engine.n_crops_trained} crops  "
                 f"[{self._engine.device_name}]"
             )
             self._train_status.setStyleSheet(self._SS_OK)
             self.run_btn.setEnabled(True)
+            can_auto = bool(self._samples) and self._auto_worker is None
+            self._auto_btn.setEnabled(can_auto)
+            self._operator_btn.setEnabled(True)
         else:
             self._train_status.setText("Status: not trained")
             self._train_status.setStyleSheet(self._SS_BAD)
             self.run_btn.setEnabled(False)
+            self._auto_btn.setEnabled(False)
+            self._operator_btn.setEnabled(False)
 
     def _autosave_model_path(self) -> Path:
-        """Return today's dated model path (YYYY-MM-DD.pt)."""
-        return self._model_dir / f"{date.today().isoformat()}.pt"
+        """Return a dated+timed model path (YYYY-MM-DD_HH-MM-SS.pt)."""
+        return self._model_dir / f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.pt"
+
+    def _add_thumbnail(self, crop: np.ndarray) -> None:
+        """Append one BGR crop as a thumbnail in the reference bank gallery."""
+        th, tw = 60, 80
+        resized = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888
+        )
+        item = QListWidgetItem(
+            QIcon(QPixmap.fromImage(qimg)),
+            f"#{len(self._samples)}",
+        )
+        item.setSizeHint(QSize(90, 78))
+        self._bank_list.addItem(item)
+
+    def _add_ng_thumbnail(self, crop: np.ndarray) -> None:
+        """Append one BGR crop as a thumbnail in the NG bank gallery."""
+        th, tw = 60, 80
+        resized = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888
+        )
+        item = QListWidgetItem(
+            QIcon(QPixmap.fromImage(qimg)),
+            f"NG#{len(self._ng_samples)}",
+        )
+        item.setSizeHint(QSize(90, 78))
+        self._ng_bank_list.addItem(item)
 
     def _refresh_model_list(self, select_name: str = None):
         """Reload saved EfficientAD models into the dropdown."""
@@ -1575,10 +1954,19 @@ class SIADTab(QWidget):
 
     # ── slots ──
 
+    def _on_camera_image_loaded(self, _camera_id: int):
+        """Called whenever an image is dropped / loaded on this camera's canvas."""
+        self.status_label.setText(
+            f"Image loaded on Camera {self.camera_id} \u2014 "
+            f"click 'Add OK Image' or 'Add NG Image' to add to bank."
+        )
+
     def _on_add_sample(self):
         img = self.camera_panel.original_image
         if img is None:
-            self.status_label.setText("No image loaded.")
+            self.status_label.setText(
+                f"No image loaded — drop an image onto the Camera {self.camera_id} canvas first."
+            )
             return
         rois = self.camera_panel.rois
         added = 0
@@ -1588,10 +1976,12 @@ class SIADTab(QWidget):
             crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
             if crop.size > 0:
                 self._samples.append(crop.copy())
+                self._add_thumbnail(crop)
                 added += 1
         if added == 0:
             # No ROIs defined — use the full frame
             self._samples.append(img.copy())
+            self._add_thumbnail(img)
             added = 1
         self._refresh_ui()
         self.status_label.setText(
@@ -1601,43 +1991,194 @@ class SIADTab(QWidget):
         self._samples.clear()
         if self._engine is not None:
             self._engine.clear_crops()
+        self._bank_list.clear()
         self._refresh_ui()
-        self.status_label.setText("Reference bank cleared.")
+        self.status_label.setText("OK bank cleared.")
+
+    def _on_add_ng_sample(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText(
+                f"No image loaded \u2014 drop an image onto the Camera {self.camera_id} canvas first."
+            )
+            return
+        rois = self.camera_panel.rois
+        added = 0
+        for r in rois:
+            if r is None:
+                continue
+            crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+            if crop.size > 0:
+                self._ng_samples.append(crop.copy())
+                self._add_ng_thumbnail(crop)
+                added += 1
+        if added == 0:
+            self._ng_samples.append(img.copy())
+            self._add_ng_thumbnail(img)
+            added = 1
+        self._refresh_ui()
+        self.status_label.setText(
+            f"Added {added} NG crop(s). NG bank total: {len(self._ng_samples)}.")
+
+    def _on_import_ok(self):
+        """Open a file dialog to import multiple OK images."""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import OK Images", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp)"
+        )
+        if paths:
+            self._on_ok_bank_drop(paths)
+
+    def _on_import_ng(self):
+        """Open a file dialog to import multiple NG images."""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import NG Images", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp)"
+        )
+        if paths:
+            self._on_ng_bank_drop(paths)
+
+    def _on_ok_bank_drop(self, paths: list):
+        """Load image files dropped onto the OK bank gallery."""
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._samples.append(crop.copy())
+                    self._add_thumbnail(crop)
+                    added = True
+            if not added:
+                self._samples.append(img.copy())
+                self._add_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} OK image(s) from file.  Bank total: {len(self._samples)}.")
+
+    def _on_ng_bank_drop(self, paths: list):
+        """Load image files dropped onto the NG bank gallery."""
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._ng_samples.append(crop.copy())
+                    self._add_ng_thumbnail(crop)
+                    added = True
+            if not added:
+                self._ng_samples.append(img.copy())
+                self._add_ng_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} NG image(s) from file.  Bank total: {len(self._ng_samples)}.")
+
+    def _on_clear_ng_samples(self):
+        self._ng_samples.clear()
+        self._ng_bank_list.clear()
+        self._refresh_ui()
+        self.status_label.setText("NG bank cleared.")
 
     def _on_train(self):
         if self._engine is None or self._worker is not None:
             return
-        n_epochs = self._sl_epochs.value()
-        self._train_btn.setEnabled(False)
-        self._progress.setValue(0)
-        self._progress.setVisible(True)
+        # Stop auto-inspect if it's running
+        if self._auto_worker is not None:
+            self._auto_worker.request_stop()
+            self._auto_worker = None
+            self._auto_btn.setText("\u27f3  Auto Inspect")
+            self._auto_btn.setChecked(False)
+        self._plot.clear()
+        self._epoch_lbl.setText("Epoch: —  |  Accuracy: —  |  Best: —")
         self._train_status.setText("Training\u2026")
         self._train_status.setStyleSheet(self._SS_MID)
-        self._worker = _TrainWorker(
-            self._engine, list(self._samples), n_epochs, parent=self
+        self._worker = _ContinuousTrainWorker(
+            self._engine, list(self._samples),
+            ng_crops=list(self._ng_samples) if self._ng_samples else None,
+            parent=self
         )
-        self._worker.progress.connect(self._on_train_progress)
+        self._worker.epoch_done.connect(self._on_epoch_done)
         self._worker.finished.connect(self._on_train_finished)
         self._worker.start()
+        self._refresh_ui()
 
-    def _on_train_progress(self, done: int, total: int):
-        self._progress.setValue(int(done * 100 / total))
-        self._train_status.setText(f"Training\u2026 epoch {done}/{total}")
+    def _on_early_stop(self):
+        if self._worker is not None:
+            self._worker.request_stop()
+            self._stop_btn.setEnabled(False)
+            self._train_status.setText("Stopping after this epoch\u2026")
+            self._train_status.setStyleSheet(self._SS_MID)
 
-    def _on_train_finished(self, success: bool, msg: str):
-        self._progress.setVisible(False)
+    def _on_epoch_done(
+        self,
+        epoch: int,
+        mean_quality: float,
+        best_quality: float,
+        best_epoch: int,
+        overlay,
+        ok_quality: float = 0.0,
+        ng_quality: float = 0.0,
+        ok_pass_count: int = 0,
+    ):
+        n_ok = len(self._samples)
+        ok_gate = f"  │  OK ≥90%: {ok_pass_count}/{n_ok}"
+        if self._ng_samples:
+            self._epoch_lbl.setText(
+                f"Epoch: {epoch}  |  Sep: {mean_quality * 100:.1f}%"
+                f"  (OK: {ok_quality * 100:.1f}%  NG: {ng_quality * 100:.1f}%)"
+                f"  |  Best: {best_quality * 100:.1f}% @ ep {best_epoch}"
+                f"{ok_gate}"
+            )
+        else:
+            self._epoch_lbl.setText(
+                f"Epoch: {epoch}  |  Quality: {mean_quality * 100:.1f}%  |  "
+                f"Best: {best_quality * 100:.1f}% @ ep {best_epoch}"
+                f"{ok_gate}"
+            )
+        self._plot.append(mean_quality, best_quality)
+        if overlay is not None:
+            self.camera_panel.set_overlay(overlay.copy())
+
+    def _on_train_finished(
+        self,
+        success: bool,
+        msg: str,
+        best_state,
+        best_accuracy: float,
+        best_epoch: int,
+    ):
         self._worker = None
+        self._stop_btn.setEnabled(True)
         status_msg = msg
         if success:
             self._train_status.setText(msg)
             self._train_status.setStyleSheet(self._SS_OK)
             try:
                 path = self._autosave_model_path()
-                self._engine.save(str(path))
+                self._engine.save_with_meta(
+                    str(path), best_state, best_accuracy, best_epoch
+                )
                 self._refresh_model_list(select_name=path.name)
-                status_msg = f"{msg} | Auto-saved: {path.name}"
+                status_msg = f"{msg} | Saved: {path.name}"
             except Exception as exc:
-                status_msg = f"{msg} | Auto-save error: {exc}"
+                status_msg = f"{msg} | Save error: {exc}"
         else:
             self._train_status.setText(f"Failed: {msg}")
             self._train_status.setStyleSheet(self._SS_BAD)
@@ -1656,6 +2197,57 @@ class SIADTab(QWidget):
             self.status_label.setText(f"Model selected: {Path(path).name}")
         except Exception as exc:
             self.status_label.setText(f"Load error: {exc}")
+
+    # ── Auto Inspect ──────────────────────────────────────────────────────────
+
+    def _on_auto_inspect_toggle(self):
+        if self._auto_worker is not None:
+            # User pressed Stop
+            self._auto_worker.request_stop()
+            # Worker will emit finished → _on_auto_inspect_finished
+            return
+        if not self._samples:
+            self.status_label.setText("Add OK images to the bank before auto inspect.")
+            self._auto_btn.setChecked(False)
+            return
+        self._auto_worker = _AutoInspectWorker(
+            self._engine,
+            list(self._samples),
+            list(self._ng_samples),
+            float(self.sl_threshold.value() / 100.0),
+            parent=self,
+        )
+        self._auto_worker.result_ready.connect(self._on_auto_inspect_result)
+        self._auto_worker.finished.connect(self._on_auto_inspect_finished)
+        self._auto_btn.setText("\u25a0  Stop Auto Inspect")
+        self._auto_btn.setChecked(True)
+        self.run_btn.setEnabled(False)
+        self._train_btn.setEnabled(False)
+        self.camera_panel.set_fps_visible(False)
+        self.status_label.setText("Auto Inspect running\u2026")
+        self._auto_worker.start()
+
+    def _on_auto_inspect_result(self, _raw, overlay, quality: float,
+                                 is_fail: bool, label: str):
+        self.camera_panel.set_overlay(overlay)
+        verdict = "FAIL" if is_fail else "PASS"
+        self.status_label.setText(
+            f"Auto Inspect \u2192 [{label}]  {quality * 100:.1f}%  {verdict}"
+        )
+
+    def _on_auto_inspect_finished(self, total: int, pass_count: int, fail_count: int):
+        self._auto_worker = None
+        self._auto_btn.setText("\u27f3  Auto Inspect")
+        self._auto_btn.setChecked(False)
+        self.camera_panel.set_fps_visible(True)
+        self.status_label.setText(
+            f"Auto Inspect stopped.  "
+            f"Total: {total}  \u2022  PASS: {pass_count}  \u2022  FAIL: {fail_count}"
+        )
+        self._refresh_ui()
+
+    def _on_operator_mode(self):
+        self.operator_mode_requested.emit()
 
     def _on_run(self):
         img = self.camera_panel.original_image
@@ -1686,11 +2278,56 @@ class SIADTab(QWidget):
         return float(self.sl_threshold.value() / 100.0)
 
 
-class MIADTab(QWidget):
-    """Multiple-Image / Multi-View Anomaly Detection (MIAD) configuration & run tab.
+class _BuildBankWorker(QThread):
+    """Run AnomalyDINOEngine.build_memory_bank() off the UI thread."""
 
-    Placeholder — wire up a real model in pipeline.inspect_miad() when ready.
+    finished      = pyqtSignal(bool, str)   # success, message
+    status_update = pyqtSignal(str)         # live progress text
+
+    def __init__(self, engine, samples, parent=None):
+        super().__init__(parent)
+        self._engine  = engine
+        self._samples = samples
+
+    def run(self):
+        try:
+            n = len(self._samples)
+            # Step 1 — load / warm up the backbone
+            self.status_update.emit("Loading DINOv2 backbone…")
+            self._engine._ensure_model()
+            dev = self._engine._device
+            self.status_update.emit(
+                f"Backbone ready on [{dev}].  Extracting features from {n} image(s)…"
+            )
+
+            # Step 2 — build the bank (feature extraction + FAISS index)
+            self._engine.build_memory_bank(self._samples)
+
+            self.status_update.emit(
+                f"Memory bank built — {n} image(s), device [{dev}]."
+            )
+            self.finished.emit(
+                True,
+                f"Memory bank ready: {n} image(s)  [{dev}]"
+            )
+        except Exception as exc:
+            self.finished.emit(False, f"Build error: {exc}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+
+class MIADTab(QWidget):
+    """AnomalyDINO — DINOv2 feature-matching anomaly detection tab.
+
+    Builds a kNN FAISS memory bank from good images and uses cosine distance
+    of DINOv2 patch features to detect anomalies at inference time.
     """
+
+    operator_mode_requested = pyqtSignal()
+
+    _SS_OK  = "color: #55dd55; font-size: 10px; padding: 2px;"
+    _SS_MID = "color: #ddaa33; font-size: 10px; padding: 2px;"
+    _SS_BAD = "color: #dd4444; font-size: 10px; padding: 2px;"
 
     def __init__(self, camera_panel, camera_id: int,
                  pipeline: VisionPipeline, parent=None):
@@ -1698,21 +2335,57 @@ class MIADTab(QWidget):
         self.camera_panel = camera_panel
         self.camera_id    = camera_id
         self.pipeline     = pipeline
-        self._ref_images: list = []   # list of np.ndarray — reference set
 
+        self._samples:    list = []   # OK BGR crops
+        self._ng_samples: list = []   # NG BGR crops
+        self._auto_worker = None
+        self._build_worker = None
+        self._bank_dir    = Path(__file__).resolve().parents[1] / "models" / "anomalydino"
+        self._bank_dir.mkdir(parents=True, exist_ok=True)
+
+        # Engine — created on first build (or load)
+        if _DINO_ENGINE_OK and _AnomalyDINOEngine is not None:
+            self._engine = _AnomalyDINOEngine()
+        else:
+            self._engine = None
+
+        self._build_ui()
+        self._refresh_ui()
+
+        # Listen for new images on the camera canvas
+        if hasattr(camera_panel, "image_loaded"):
+            camera_panel.image_loaded.connect(self._on_camera_image_loaded)
+
+    # ── UI construction ───────────────────────────────────────────────
+
+    def _build_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        # ── Header ──
-        hdr = QLabel("Multiple-Image Anomaly Detection (MIAD)")
+        # ── Availability banner (shown only when deps missing) ───────
+        if not _DINO_ENGINE_OK:
+            banner = QLabel(
+                f"⚠  AnomalyDINO dependencies not available:\n{_DINO_ENGINE_ERR}\n"
+                "Install: pip install torch torchvision faiss-cpu scikit-learn"
+            )
+            banner.setStyleSheet(
+                "background:#5a2020; color:#ffaaaa; padding:6px; border-radius:4px;"
+                "font-size:10px;"
+            )
+            banner.setWordWrap(True)
+            layout.addWidget(banner)
+
+        # ── Header ──────────────────────────────────────────────────
+        hdr = QLabel("🦕 AnomalyDINO — DINOv2 Feature-Matching Anomaly Detection")
         hdr.setStyleSheet("font-size: 12px; font-weight: bold; color: #dddddd;")
         layout.addWidget(hdr)
 
         desc = QLabel(
-            "Builds a reference distribution from multiple good images before "
-            "flagging anomalies.\n"
-            "Typical backends: PatchCore memory bank · MVTec-AD multi-view."
+            "Extracts DINOv2 patch features from good images into a FAISS kNN "
+            "memory bank.  At test time, the distance to the nearest memory-bank "
+            "feature per patch is used as the per-pixel anomaly score.\n"
+            "No epochs — just build the bank and inspect."
         )
         desc.setStyleSheet("color: #888888; font-size: 10px;")
         desc.setWordWrap(True)
@@ -1723,107 +2396,680 @@ class MIADTab(QWidget):
         sep.setStyleSheet("color: #333333;")
         layout.addWidget(sep)
 
-        # ── Reference image bank ──
-        ref_group = QGroupBox("Reference Image Bank")
-        rg = QVBoxLayout(ref_group)
-        rg.setContentsMargins(8, 8, 8, 8)
-        rg.setSpacing(6)
-        ref_hint = QLabel(
-            "Add good (defect-free) images to build the reference distribution.\n"
-            "Then train / update the model memory bank."
-        )
-        ref_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        ref_hint.setWordWrap(True)
-        rg.addWidget(ref_hint)
-        self._ref_count_label = QLabel("Reference images: 0")
-        self._ref_count_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
-        rg.addWidget(self._ref_count_label)
-        add_ref_btn = QPushButton("Add Current Image to Reference Bank")
-        add_ref_btn.setMinimumHeight(28)
-        add_ref_btn.clicked.connect(self._on_add_ref)
-        rg.addWidget(add_ref_btn)
-        clear_ref_btn = QPushButton("Clear Reference Bank")
-        clear_ref_btn.setMinimumHeight(28)
-        clear_ref_btn.clicked.connect(self._on_clear_ref)
-        rg.addWidget(clear_ref_btn)
-        layout.addWidget(ref_group)
+        # ── Scroll area for the groups ───────────────────────────────
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        vbox  = QVBoxLayout(inner)
+        vbox.setContentsMargins(0, 0, 4, 0)
+        vbox.setSpacing(8)
+        scroll.setWidget(inner)
+        layout.addWidget(scroll, 1)
 
-        # ── Model ──
-        model_group = QGroupBox("Model")
-        mg = QVBoxLayout(model_group)
-        mg.setContentsMargins(8, 8, 8, 8)
-        mg.setSpacing(6)
-        model_hint = QLabel(
-            "Load a trained MIAD model, or build a memory bank from the "
-            "reference images above."
-        )
-        model_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        model_hint.setWordWrap(True)
-        mg.addWidget(model_hint)
-        self._model_status = QLabel("Model: not loaded")
-        self._model_status.setStyleSheet("color: #884444; font-size: 10px; padding: 2px;")
-        mg.addWidget(self._model_status)
-        layout.addWidget(model_group)
+        # ── Good Image Bank ──────────────────────────────────────────
+        ok_group = QGroupBox("Good-Image Reference Bank")
+        og = QVBoxLayout(ok_group)
+        og.setContentsMargins(8, 8, 8, 8)
+        og.setSpacing(6)
 
-        # ── Threshold ──
-        thresh_group = QGroupBox("Anomaly Score Threshold")
-        tg = QVBoxLayout(thresh_group)
-        tg.setContentsMargins(8, 8, 8, 8)
-        tg.setSpacing(4)
+        ok_hint = QLabel(
+            "Drag image files here, or use the buttons below.\n"
+            "Minimum 1 good image required to build the memory bank."
+        )
+        ok_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        ok_hint.setWordWrap(True)
+        og.addWidget(ok_hint)
+
+        self._bank_list = _DropBankWidget(self)
+        self._bank_list.images_dropped.connect(self._on_bank_drop)
+        self._bank_list.setFixedHeight(96)
+        og.addWidget(self._bank_list)
+
+        self._bank_count_lbl = QLabel("OK bank: 0 images")
+        self._bank_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        og.addWidget(self._bank_count_lbl)
+
+        ok_btn_row = QHBoxLayout()
+        self._add_ok_btn = QPushButton("Add OK Image")
+        self._add_ok_btn.setMinimumHeight(26)
+        self._add_ok_btn.clicked.connect(self._on_add_sample)
+        ok_btn_row.addWidget(self._add_ok_btn)
+
+        self._import_ok_btn = QPushButton("Import OK…")
+        self._import_ok_btn.setMinimumHeight(26)
+        self._import_ok_btn.clicked.connect(self._on_import_ok_samples)
+        ok_btn_row.addWidget(self._import_ok_btn)
+
+        self._clear_ok_btn = QPushButton("Clear OK")
+        self._clear_ok_btn.setMinimumHeight(26)
+        self._clear_ok_btn.clicked.connect(self._on_clear_samples)
+        ok_btn_row.addWidget(self._clear_ok_btn)
+        og.addLayout(ok_btn_row)
+
+        vbox.addWidget(ok_group)
+
+        # ── NG Image Bank (for auto-inspect cycling) ─────────────────
+        ng_group = QGroupBox("NG Image Bank  (optional — for Auto Inspect)")
+        ng = QVBoxLayout(ng_group)
+        ng.setContentsMargins(8, 8, 8, 8)
+        ng.setSpacing(6)
+
+        ng_hint = QLabel(
+            "Add defective images here so Auto Inspect can cycle through "
+            "OK and NG images for live demo/validation."
+        )
+        ng_hint.setStyleSheet("color: #777777; font-size: 10px;")
+        ng_hint.setWordWrap(True)
+        ng.addWidget(ng_hint)
+
+        self._ng_bank_list = _DropBankWidget(self)
+        self._ng_bank_list.images_dropped.connect(self._on_ng_bank_drop)
+        self._ng_bank_list.setFixedHeight(80)
+        ng.addWidget(self._ng_bank_list)
+
+        self._ng_count_lbl = QLabel("NG bank: 0 images")
+        self._ng_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        ng.addWidget(self._ng_count_lbl)
+
+        ng_btn_row = QHBoxLayout()
+        self._add_ng_btn = QPushButton("Add NG Image")
+        self._add_ng_btn.setMinimumHeight(26)
+        self._add_ng_btn.clicked.connect(self._on_add_ng_sample)
+        ng_btn_row.addWidget(self._add_ng_btn)
+
+        self._import_ng_btn = QPushButton("Import NG…")
+        self._import_ng_btn.setMinimumHeight(26)
+        self._import_ng_btn.clicked.connect(self._on_import_ng_samples)
+        ng_btn_row.addWidget(self._import_ng_btn)
+
+        self._clear_ng_btn = QPushButton("Clear NG")
+        self._clear_ng_btn.setMinimumHeight(26)
+        self._clear_ng_btn.clicked.connect(self._on_clear_ng_samples)
+        ng_btn_row.addWidget(self._clear_ng_btn)
+        ng.addLayout(ng_btn_row)
+
+        vbox.addWidget(ng_group)
+
+        # ── Memory Bank Builder ───────────────────────────────────────
+        mb_group = QGroupBox("Memory Bank")
+        mb = QVBoxLayout(mb_group)
+        mb.setContentsMargins(8, 8, 8, 8)
+        mb.setSpacing(6)
+
+        bb_row = QHBoxLayout()
+        bb_lbl = QLabel("Backbone:")
+        bb_lbl.setStyleSheet("color: #bbbbbb; font-size: 10px;")
+        bb_row.addWidget(bb_lbl)
+        self._backbone_combo = QComboBox()
+        if _AnomalyDINOEngine is not None:
+            for name in _AnomalyDINOEngine.BACKBONE_OPTIONS:
+                self._backbone_combo.addItem(name)
+        self._backbone_combo.setCurrentIndex(0)
+        self._backbone_combo.currentIndexChanged.connect(self._on_backbone_changed)
+        bb_row.addWidget(self._backbone_combo, 1)
+        mb.addLayout(bb_row)
+
+        res_row = QHBoxLayout()
+        res_lbl = QLabel("Resolution:")
+        res_lbl.setStyleSheet("color: #bbbbbb; font-size: 10px;")
+        res_row.addWidget(res_lbl)
+        self._resolution_combo = QComboBox()
+        for res, hint in [(112, "112 — fastest"), (224, "224 — balanced"),
+                          (336, "336 — accurate"), (448, "448 — best")]:
+            self._resolution_combo.addItem(hint, res)
+        self._resolution_combo.setCurrentIndex(1)   # 224 default
+        self._resolution_combo.currentIndexChanged.connect(self._on_resolution_changed)
+        res_row.addWidget(self._resolution_combo, 1)
+        mb.addLayout(res_row)
+
+        self._build_btn = QPushButton("▶  Build Memory Bank")
+        self._build_btn.setMinimumHeight(30)
+        self._build_btn.setObjectName("build_bank_btn")
+        self._build_btn.clicked.connect(self._on_build_bank)
+        mb.addWidget(self._build_btn)
+
+        self._build_status = QLabel("Bank: not built")
+        self._build_status.setStyleSheet(self._SS_MID)
+        mb.addWidget(self._build_status)
+
+        vbox.addWidget(mb_group)
+
+        # ── Bank File ─────────────────────────────────────────────────
+        file_group = QGroupBox("Bank File")
+        fg = QVBoxLayout(file_group)
+        fg.setContentsMargins(8, 8, 8, 8)
+        fg.setSpacing(6)
+
+        self._bank_combo = QComboBox()
+        self._bank_combo.addItem("Select saved bank...", None)
+        self._bank_combo.currentIndexChanged.connect(self._on_bank_selected)
+        fg.addWidget(self._bank_combo)
+
+        bank_file_row = QHBoxLayout()
+        self._save_bank_btn = QPushButton("Save Bank")
+        self._save_bank_btn.setMinimumHeight(26)
+        self._save_bank_btn.clicked.connect(self._on_save_bank)
+        bank_file_row.addWidget(self._save_bank_btn)
+
+        self._load_bank_btn = QPushButton("Load Bank…")
+        self._load_bank_btn.setMinimumHeight(26)
+        self._load_bank_btn.clicked.connect(self._on_load_bank)
+        bank_file_row.addWidget(self._load_bank_btn)
+        fg.addLayout(bank_file_row)
+
+        self._refresh_bank_list()
+        vbox.addWidget(file_group)
+
+        # ── Inspection ────────────────────────────────────────────────
+        insp_group = QGroupBox("Inspection")
+        ig = QVBoxLayout(insp_group)
+        ig.setContentsMargins(8, 8, 8, 8)
+        ig.setSpacing(6)
+
         self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
         self.sl_threshold.setToolTip(
-            "Pixels with anomaly score above this threshold are flagged.")
-        tg.addWidget(self.sl_threshold)
-        layout.addWidget(thresh_group)
+            "Quality score below this threshold → FAIL.  "
+            "1 = 100 % (perfect) — lower = stricter detection."
+        )
+        ig.addWidget(self.sl_threshold)
 
-        # ── Run button ──
-        self.run_btn = QPushButton("Run MIAD Inspection")
+        self.run_btn = QPushButton("▶  Run AnomalyDINO")
         self.run_btn.setObjectName("inspect_btn")
-        self.run_btn.setMinimumHeight(34)
+        self.run_btn.setMinimumHeight(30)
         self.run_btn.clicked.connect(self._on_run)
-        layout.addWidget(self.run_btn)
+        ig.addWidget(self.run_btn)
 
+        self._auto_btn = QPushButton("⟳  Auto Inspect")
+        self._auto_btn.setMinimumHeight(28)
+        self._auto_btn.setCheckable(True)
+        self._auto_btn.clicked.connect(self._on_auto_inspect_toggle)
+        ig.addWidget(self._auto_btn)
+
+        vbox.addWidget(insp_group)
+        vbox.addStretch()
+
+        # ── Operator Mode ─────────────────────────────────────────────
+        self._op_btn = QPushButton("🔳  Operator Mode")
+        self._op_btn.setMinimumHeight(32)
+        self._op_btn.clicked.connect(self._on_operator_mode)
+        layout.addWidget(self._op_btn)
+
+        # ── Status label ──────────────────────────────────────────────
         self.status_label = QLabel("Ready.")
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
         layout.addWidget(self.status_label)
 
-        layout.addStretch()
+    # ── Thumbnail helpers ─────────────────────────────────────────────
 
-    def _on_add_ref(self):
+    def _add_thumbnail(self, crop: np.ndarray) -> None:
+        th, tw = 60, 80
+        resized = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888
+        )
+        item = QListWidgetItem(
+            QIcon(QPixmap.fromImage(qimg)),
+            f"#{len(self._samples)}",
+        )
+        item.setSizeHint(QSize(90, 78))
+        self._bank_list.addItem(item)
+
+    def _add_ng_thumbnail(self, crop: np.ndarray) -> None:
+        th, tw = 60, 80
+        resized = cv2.resize(crop, (tw, th), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888
+        )
+        item = QListWidgetItem(
+            QIcon(QPixmap.fromImage(qimg)),
+            f"NG#{len(self._ng_samples)}",
+        )
+        item.setSizeHint(QSize(90, 78))
+        self._ng_bank_list.addItem(item)
+
+    # ── UI state refresh ──────────────────────────────────────────────
+
+    def _refresh_ui(self):
+        has_ok     = len(self._samples) > 0
+        is_trained = self._engine is not None and getattr(self._engine, "trained", False)
+        is_running = self._auto_worker is not None
+        is_building = self._build_worker is not None
+        dino_ok    = _DINO_ENGINE_OK and self._engine is not None
+
+        self._build_btn.setEnabled(dino_ok and has_ok and not is_running and not is_building)
+        self.run_btn.setEnabled(is_trained and not is_running and not is_building)
+        self._auto_btn.setEnabled((has_ok and not is_running or is_running) and not is_building)
+        self._save_bank_btn.setEnabled(is_trained and not is_building)
+        self._bank_count_lbl.setText(f"OK bank: {len(self._samples)} images")
+        self._ng_count_lbl.setText(f"NG bank: {len(self._ng_samples)} images")
+        if is_trained:
+            self._build_status.setText("Bank: ready ✓")
+            self._build_status.setStyleSheet(self._SS_OK)
+        elif dino_ok:
+            self._build_status.setText("Bank: not built — add images and press Build")
+            self._build_status.setStyleSheet(self._SS_MID)
+        else:
+            self._build_status.setText("Bank: AnomalyDINO not available")
+            self._build_status.setStyleSheet(self._SS_BAD)
+
+    def _refresh_bank_list(self, select_name: str = None):
+        """Reload saved AnomalyDINO bank directories into the combo."""
+        banks = sorted(
+            [p for p in self._bank_dir.iterdir() if p.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        self._bank_combo.blockSignals(True)
+        self._bank_combo.clear()
+        self._bank_combo.addItem("Select saved bank...", None)
+        for p in banks:
+            self._bank_combo.addItem(p.name, str(p))
+        self._bank_combo.blockSignals(False)
+        if select_name:
+            idx = self._bank_combo.findText(select_name)
+            if idx >= 0:
+                self._bank_combo.setCurrentIndex(idx)
+
+    # ── OK bank slots ─────────────────────────────────────────────────
+
+    def _on_camera_image_loaded(self, _camera_id: int):
+        self.status_label.setText(
+            f"Image loaded on Camera {self.camera_id} — "
+            "click 'Add OK Image' or 'Add NG Image' to add to bank."
+        )
+
+    def _on_add_sample(self):
         img = self.camera_panel.original_image
         if img is None:
-            self.status_label.setText("No image loaded.")
+            self.status_label.setText(
+                f"No image loaded — drop an image onto the Camera {self.camera_id} canvas first."
+            )
             return
-        self._ref_images.append(img.copy())
-        self._ref_count_label.setText(
-            f"Reference images: {len(self._ref_images)}")
+        rois = self.camera_panel.rois
+        added = False
+        for r in rois:
+            if r is None:
+                continue
+            crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+            if crop.size > 0:
+                self._samples.append(crop.copy())
+                self._add_thumbnail(crop)
+                added = True
+        if not added:
+            self._samples.append(img.copy())
+            self._add_thumbnail(img)
+        self._refresh_ui()
         self.status_label.setText(
-            f"Added image #{len(self._ref_images)} to reference bank.")
+            f"Added image #{len(self._samples)} to OK bank."
+        )
 
-    def _on_clear_ref(self):
-        self._ref_images.clear()
-        self._ref_count_label.setText("Reference images: 0")
-        self.status_label.setText("Reference bank cleared.")
+    def _on_import_ok_samples(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import Good Images", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tiff *.tif)"
+        )
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._samples.append(crop.copy())
+                    self._add_thumbnail(crop)
+                    added = True
+            if not added:
+                self._samples.append(img.copy())
+                self._add_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} OK image(s).  Bank total: {len(self._samples)}."
+            )
+
+    def _on_clear_samples(self):
+        self._samples.clear()
+        self._bank_list.clear()
+        if self._engine is not None:
+            self._engine.trained = False
+        self._refresh_ui()
+        self.status_label.setText("OK bank cleared.  Memory bank reset.")
+
+    def _on_bank_drop(self, paths: list):
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._samples.append(crop.copy())
+                    self._add_thumbnail(crop)
+                    added = True
+            if not added:
+                self._samples.append(img.copy())
+                self._add_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} OK image(s).  Bank total: {len(self._samples)}."
+            )
+
+    # ── NG bank slots ─────────────────────────────────────────────────
+
+    def _on_add_ng_sample(self):
+        img = self.camera_panel.original_image
+        if img is None:
+            self.status_label.setText(
+                f"No image loaded — drop an image onto the Camera {self.camera_id} canvas first."
+            )
+            return
+        rois = self.camera_panel.rois
+        added = False
+        for r in rois:
+            if r is None:
+                continue
+            crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+            if crop.size > 0:
+                self._ng_samples.append(crop.copy())
+                self._add_ng_thumbnail(crop)
+                added = True
+        if not added:
+            self._ng_samples.append(img.copy())
+            self._add_ng_thumbnail(img)
+        self._refresh_ui()
+        self.status_label.setText(
+            f"Added image #{len(self._ng_samples)} to NG bank."
+        )
+
+    def _on_import_ng_samples(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Import NG Images", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tiff *.tif)"
+        )
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._ng_samples.append(crop.copy())
+                    self._add_ng_thumbnail(crop)
+                    added = True
+            if not added:
+                self._ng_samples.append(img.copy())
+                self._add_ng_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} NG image(s).  Bank total: {len(self._ng_samples)}."
+            )
+
+    def _on_clear_ng_samples(self):
+        self._ng_samples.clear()
+        self._ng_bank_list.clear()
+        self._refresh_ui()
+        self.status_label.setText("NG bank cleared.")
+
+    def _on_ng_bank_drop(self, paths: list):
+        rois = self.camera_panel.rois
+        loaded = 0
+        for path in paths:
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            added = False
+            for r in rois:
+                if r is None:
+                    continue
+                crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+                if crop.size > 0:
+                    self._ng_samples.append(crop.copy())
+                    self._add_ng_thumbnail(crop)
+                    added = True
+            if not added:
+                self._ng_samples.append(img.copy())
+                self._add_ng_thumbnail(img)
+            loaded += 1
+        if loaded:
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Added {loaded} NG image(s).  Bank total: {len(self._ng_samples)}."
+            )
+
+    # ── Memory bank build ─────────────────────────────────────────────
+
+    def _current_resolution(self) -> int:
+        return int(self._resolution_combo.currentData() or 224)
+
+    def _on_backbone_changed(self, index: int):
+        """Reset the engine when the user selects a different backbone."""
+        if self._engine is None:
+            return
+        new_name = self._backbone_combo.itemText(index)
+        res = self._current_resolution()
+        if new_name and (new_name != getattr(self._engine, "_model_name", "")
+                         or res != getattr(self._engine, "_resolution", 224)):
+            self._engine = _AnomalyDINOEngine(model_name=new_name, resolution=res)
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Backbone: {new_name}  res: {res}px — rebuild the memory bank."
+            )
+
+    def _on_resolution_changed(self, _index: int):
+        """Reset the engine when resolution changes."""
+        if self._engine is None:
+            return
+        res = self._current_resolution()
+        name = self._backbone_combo.currentText()
+        if res != getattr(self._engine, "_resolution", 224):
+            self._engine = _AnomalyDINOEngine(model_name=name, resolution=res)
+            self._refresh_ui()
+            self.status_label.setText(
+                f"Resolution set to {res}px — rebuild the memory bank."
+            )
+
+    def _on_build_bank(self):
+        if not self._samples:
+            self.status_label.setText("Add at least one OK image before building.")
+            return
+        if self._engine is None:
+            self.status_label.setText("AnomalyDINO not available — check dependencies.")
+            return
+        if self._build_worker is not None:
+            return   # already building
+        self._build_btn.setEnabled(False)
+        self._build_btn.setText("⏳  Building…")
+        self._build_status.setText("Building memory bank…")
+        self._build_status.setStyleSheet(self._SS_MID)
+        self.status_label.setText("Extracting DINOv2 features — please wait…")
+        self._build_worker = _BuildBankWorker(self._engine, list(self._samples), parent=self)
+        self._build_worker.status_update.connect(self.status_label.setText)
+        self._build_worker.finished.connect(self._on_build_finished)
+        self._build_worker.start()
+
+    def _on_build_finished(self, success: bool, msg: str):
+        self._build_worker = None
+        self._build_btn.setText("▶  Build Memory Bank")
+        if success:
+            self._build_status.setText(f"Bank: ready ✓  ({len(self._samples)} image(s))")
+            self._build_status.setStyleSheet(self._SS_OK)
+        else:
+            self._build_status.setText(f"Build failed")
+            self._build_status.setStyleSheet(self._SS_BAD)
+        self.status_label.setText(msg)
+        self._refresh_ui()
+
+    # ── Save / load ───────────────────────────────────────────────────
+
+    def _on_save_bank(self):
+        if self._engine is None or not getattr(self._engine, "trained", False):
+            self.status_label.setText("No trained memory bank to save.")
+            return
+        name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        path = self._bank_dir / name
+        try:
+            self._engine.save(path)
+            self._refresh_bank_list(select_name=name)
+            self.status_label.setText(f"Bank saved: {name}")
+        except Exception as exc:
+            self.status_label.setText(f"Save error: {exc}")
+
+    def _sync_combos_from_engine(self):
+        """Update backbone and resolution combos to match the loaded engine."""
+        idx = self._backbone_combo.findText(self._engine._model_name)
+        if idx >= 0:
+            self._backbone_combo.blockSignals(True)
+            self._backbone_combo.setCurrentIndex(idx)
+            self._backbone_combo.blockSignals(False)
+        # find closest resolution
+        res = getattr(self._engine, "_resolution", 224)
+        for i in range(self._resolution_combo.count()):
+            if self._resolution_combo.itemData(i) == res:
+                self._resolution_combo.blockSignals(True)
+                self._resolution_combo.setCurrentIndex(i)
+                self._resolution_combo.blockSignals(False)
+                break
+
+    def _on_load_bank(self):
+        if self._engine is None:
+            self.status_label.setText("AnomalyDINO not available.")
+            return
+        path = QFileDialog.getExistingDirectory(
+            self, "Select Bank Directory", str(self._bank_dir)
+        )
+        if not path:
+            return
+        try:
+            self._engine.load(path)
+            name = Path(path).name
+            self._sync_combos_from_engine()
+            self._refresh_bank_list(select_name=name)
+            self._refresh_ui()
+            self.status_label.setText(f"Bank loaded: {name}")
+        except Exception as exc:
+            self.status_label.setText(f"Load error: {exc}")
+
+    def _on_bank_selected(self, index: int):
+        if self._engine is None:
+            return
+        path = self._bank_combo.itemData(index)
+        if not path:
+            return
+        try:
+            self._engine.load(path)
+            self._sync_combos_from_engine()
+            self._refresh_ui()
+            self.status_label.setText(f"Bank loaded: {Path(path).name}")
+        except Exception as exc:
+            self.status_label.setText(f"Load error: {exc}")
+
+    # ── Auto Inspect ──────────────────────────────────────────────────
+
+    def _on_auto_inspect_toggle(self):
+        if self._auto_worker is not None:
+            self._auto_worker.request_stop()
+            return
+        if not self._samples:
+            self.status_label.setText("Add OK images before starting Auto Inspect.")
+            self._auto_btn.setChecked(False)
+            return
+        self._auto_worker = _AutoInspectWorker(
+            self._engine,
+            list(self._samples),
+            list(self._ng_samples),
+            float(self.sl_threshold.value() / 100.0),
+            parent=self,
+        )
+        self._auto_worker.result_ready.connect(self._on_auto_inspect_result)
+        self._auto_worker.finished.connect(self._on_auto_inspect_finished)
+        self._auto_btn.setText("■  Stop Auto Inspect")
+        self._auto_btn.setChecked(True)
+        self.run_btn.setEnabled(False)
+        self._build_btn.setEnabled(False)
+        self.camera_panel.set_fps_visible(False)
+        self.status_label.setText("Auto Inspect running…")
+        self._auto_worker.start()
+
+    def _on_auto_inspect_result(self, _raw, overlay, quality: float,
+                                 is_fail: bool, label: str):
+        self.camera_panel.set_overlay(overlay)
+        verdict = "FAIL" if is_fail else "PASS"
+        self.status_label.setText(
+            f"Auto Inspect → [{label}]  {quality * 100:.1f}%  {verdict}"
+        )
+
+    def _on_auto_inspect_finished(self, total: int, pass_count: int, fail_count: int):
+        self._auto_worker = None
+        self._auto_btn.setText("⟳  Auto Inspect")
+        self._auto_btn.setChecked(False)
+        self.camera_panel.set_fps_visible(True)
+        self.status_label.setText(
+            f"Auto Inspect stopped.  "
+            f"Total: {total}  •  PASS: {pass_count}  •  FAIL: {fail_count}"
+        )
+        self._refresh_ui()
+
+    # ── Run / Operator mode ───────────────────────────────────────────
 
     def _on_run(self):
         img = self.camera_panel.original_image
         if img is None:
             self.status_label.setText(
-                "No image loaded — drop an image onto the camera view first.")
+                "No image loaded — drop an image onto the camera view first."
+            )
             return
-        self.status_label.setText("Running MIAD\u2026")
-        t0 = time.perf_counter()
-        result_img, report, abs_rois = self.pipeline.inspect_miad(
-            img, self.camera_panel.rois,
-            ref_images=self._ref_images,
-            threshold=self.sl_threshold.value() / 100.0,
-        )
-        elapsed_ms = (time.perf_counter() - t0) * 1000
-        if result_img is not None:
-            _draw_inspection_time(result_img, elapsed_ms)
-            self.camera_panel.set_overlay(result_img)
-        self.status_label.setText(report or "MIAD complete.")
+        self.status_label.setText("Running AnomalyDINO…")
+        try:
+            t0 = time.perf_counter()
+            result_img, report, abs_rois = self.pipeline.inspect_anomalydino(
+                img, self.camera_panel.rois,
+                engine=self._engine,
+                threshold=self.sl_threshold.value() / 100.0,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            if result_img is not None:
+                _draw_inspection_time(result_img, elapsed_ms)
+                self.camera_panel.set_overlay(result_img)
+            self.status_label.setText(report or "AnomalyDINO complete.")
+        except Exception as exc:
+            self.status_label.setText(f"AnomalyDINO run error: {exc}")
+
+    def _on_operator_mode(self):
+        self.operator_mode_requested.emit()
+
+    # ── Public API ────────────────────────────────────────────────────
+
+    def get_engine(self):
+        return self._engine
+
+    def get_threshold(self) -> float:
+        return float(self.sl_threshold.value() / 100.0)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1909,7 +3155,8 @@ class CameraTab(QWidget):
         sub_tabs.addTab(_wrap(self.trigger_tab), "Trigger")
         self.siad_tab = SIADTab(camera_panel, camera_id, self.pipeline)
         sub_tabs.addTab(_wrap(self.siad_tab), "AD")
-        sub_tabs.addTab(_wrap(MIADTab(camera_panel, camera_id, self.pipeline)), "AD1")
+        self.miad_tab = MIADTab(camera_panel, camera_id, self.pipeline)
+        sub_tabs.addTab(_wrap(self.miad_tab), "AD1")
 
         self.learn_tab.mode_changed.connect(self._on_learn_mode_changed)
         self.inspection_tab.mode_changed.connect(self._on_inspect_mode_changed)
@@ -1942,6 +3189,12 @@ class CameraTab(QWidget):
 
     def get_siad_threshold(self) -> float:
         return self.siad_tab.get_threshold()
+
+    def get_miad_engine(self):
+        return self.miad_tab.get_engine()
+
+    def get_miad_threshold(self) -> float:
+        return self.miad_tab.get_threshold()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2298,7 +3551,7 @@ class _RecipePlaceholder(QWidget):
             "  font-size: 12px;"
             "}"
             "QListWidget::item:selected {"
-            "  background-color: #2e4a6e;"
+            "  background-color: #2e2e2e;"
             "  color: #ffffff;"
             "}"
             "QListWidget::item:hover {"
@@ -2619,6 +3872,746 @@ class ReceivedImagesTab(QWidget):
 
 
 # ──────────────────────────────────────────────────────────────────────
+# Operator Mode — secondary full-screen monitoring window
+# ──────────────────────────────────────────────────────────────────────
+
+class _OpPlot(QWidget):
+    """Compact quality-over-time plot with red NG markers for OperatorWindow."""
+
+    _MAX_POINTS = 300
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self._title     = title
+        self._qualities: list = []
+        self._ng_flags:  list = []
+        self.setFixedHeight(88)
+        self.setStyleSheet("background: #121212; border-radius: 3px;")
+
+    def append(self, quality: float, is_fail: bool) -> None:
+        self._qualities.append(quality)
+        self._ng_flags.append(is_fail)
+        if len(self._qualities) > self._MAX_POINTS:
+            self._qualities.pop(0)
+            self._ng_flags.pop(0)
+        self.update()
+
+    def clear(self) -> None:
+        self._qualities.clear()
+        self._ng_flags.clear()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        pad_l, pad_r, pad_t, pad_b = 5, 5, 14, 5
+
+        painter.fillRect(0, 0, w, h, QColor("#121212"))
+
+        # Title
+        painter.setPen(QColor("#666666"))
+        painter.setFont(QFont("Helvetica Neue", 8))
+        painter.drawText(pad_l, 1, w - pad_l - pad_r, 13,
+                         Qt.AlignLeft | Qt.AlignVCenter, self._title)
+
+        n = len(self._qualities)
+        if n == 0:
+            painter.setPen(QColor("#444444"))
+            painter.drawText(0, pad_t, w, h - pad_t,
+                             Qt.AlignCenter, "No data yet")
+            painter.end()
+            return
+
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+
+        def x_pos(i: int) -> float:
+            return pad_l + (i / max(n - 1, 1)) * plot_w
+
+        def y_pos(v: float) -> float:
+            return h - pad_b - max(0.0, min(1.0, v)) * plot_h
+
+        # 50 % quality reference line
+        y_ref = int(y_pos(0.5))
+        painter.setPen(QPen(QColor("#2a2a2a"), 1, Qt.DashLine))
+        painter.drawLine(pad_l, y_ref, w - pad_r, y_ref)
+
+        # Quality line
+        pen = QPen(QColor("#888888"), 1.2)
+        painter.setPen(pen)
+        for i in range(1, n):
+            painter.drawLine(
+                int(x_pos(i - 1)), int(y_pos(self._qualities[i - 1])),
+                int(x_pos(i)),     int(y_pos(self._qualities[i])),
+            )
+
+        # NG dots — red to stand out clearly
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ff3333"))
+        for i, (q, ng) in enumerate(zip(self._qualities, self._ng_flags)):
+            if ng:
+                cx, cy = int(x_pos(i)), int(y_pos(q))
+                painter.drawEllipse(cx - 3, cy - 3, 6, 6)
+
+        painter.end()
+
+
+class _OperatorCamPanel(QFrame):
+    """Bordered camera preview panel for OperatorWindow.
+
+    Shows a title, a resizable image area, and a verdict badge. The frame
+    border pulses red when a consecutive-NG warning is active.
+    """
+
+    _S_NORMAL    = ("QFrame { border: 2px solid #3a3a3a; border-radius: 5px;"
+                    " background: #0d0d0d; }")
+    _S_PULSE_ON  = ("QFrame { border: 3px solid #dddddd; border-radius: 5px;"
+                    " background: #1a1a1a; }")
+    _S_PULSE_OFF = ("QFrame { border: 3px solid #555555; border-radius: 5px;"
+                    " background: #0d0d0d; }")
+    _CHILD_SS    = "background: transparent; border: none;"
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(self._S_NORMAL)
+        self._pulse_timer = QTimer(self)
+        self._pulse_state = False
+        self._pulse_timer.timeout.connect(self._tick)
+
+        # state for image-overlay verdict
+        self._current_bgr   = None
+        self._overlay_text  = ""
+        self._overlay_fail  = False
+
+        lv = QVBoxLayout(self)
+        lv.setContentsMargins(5, 5, 5, 5)
+        lv.setSpacing(2)
+
+        title_lbl = QLabel(title)
+        title_lbl.setStyleSheet(self._CHILD_SS + " color: #888888; font-size: 10px;"
+                                " font-weight: bold;")
+        title_lbl.setAlignment(Qt.AlignCenter)
+        lv.addWidget(title_lbl)
+
+        self._img_lbl = QLabel()
+        self._img_lbl.setAlignment(Qt.AlignCenter)
+        self._img_lbl.setStyleSheet("background: #060606; border: none;")
+        # Ignored policy: layout allocates space based on the parent frame,
+        # not the pixmap size — prevents the sizeHint feedback loop that
+        # causes the window to slowly grow while inspecting.
+        self._img_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self._img_lbl.setMinimumSize(1, 1)
+        lv.addWidget(self._img_lbl, stretch=1)
+
+    # ── public API ────────────────────────────────────────────────────
+
+    def set_image(self, bgr: np.ndarray) -> None:
+        if bgr is None:
+            return
+        self._current_bgr = bgr
+        self._redraw()
+
+    def set_verdict(self, quality: float, is_fail: bool, src_label: str = "") -> None:
+        self._overlay_text = "No Good" if is_fail else "Good"
+        self._overlay_fail = is_fail
+        self._redraw()
+
+    def _redraw(self) -> None:
+        """Scale the stored frame and composite the GOOD/NO GOOD verdict overlay."""
+        bgr = self._current_bgr
+        if bgr is None:
+            return
+        h, w = bgr.shape[:2]
+        lw = max(self._img_lbl.width(), 160)
+        lh = max(self._img_lbl.height(), 120)
+        scale = min(lw / w, lh / h)
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        rgb = cv2.cvtColor(cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA),
+                           cv2.COLOR_BGR2RGB)
+        rgb_bytes = rgb.tobytes()
+        qimg = QImage(rgb_bytes, nw, nh, rgb.strides[0], QImage.Format_RGB888)
+        px = QPixmap.fromImage(qimg)
+
+        if self._overlay_text:
+            painter = QPainter(px)
+            painter.setRenderHint(QPainter.Antialiasing)
+            # Fit font to ~1/4 image height, shrink until text fits within width
+            font = QFont("Arial")
+            font.setBold(True)
+            fs = max(10, int(nh // 4 * 0.8))
+            font.setPixelSize(fs)
+            painter.setFont(font)
+            margin = 4
+            max_tw = nw - margin * 2
+            while fs > 10 and painter.fontMetrics().horizontalAdvance(self._overlay_text) > max_tw:
+                fs -= 2
+                font.setPixelSize(fs)
+                painter.setFont(font)
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(self._overlay_text)
+            th = fm.height()
+            text_rect = QRect(nw - tw - margin, nh - th - margin, tw, th)
+            text_color = (QColor("#ff3333") if self._overlay_fail
+                          else QColor("#33cc55"))
+            painter.setPen(text_color)
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignTop,
+                             self._overlay_text)
+            painter.end()
+
+        self._img_lbl.setPixmap(px)
+
+    def start_pulse(self) -> None:
+        if not self._pulse_timer.isActive():
+            self._pulse_state = False
+            self._pulse_timer.start(400)
+
+    def stop_pulse(self) -> None:
+        self._pulse_timer.stop()
+        self._pulse_state = False
+        self.setStyleSheet(self._S_NORMAL)
+
+    # ── private ───────────────────────────────────────────────────────
+
+    def _tick(self) -> None:
+        self._pulse_state = not self._pulse_state
+        self.setStyleSheet(self._S_PULSE_ON if self._pulse_state else self._S_PULSE_OFF)
+
+
+# ── combined verdict banner ────────────────────────────────────────────────────
+
+class _CombinedVerdictBanner(QFrame):
+    """Thin banner between the two inspection panels showing the combined result.
+
+    GOOD  if both cameras pass.
+    NO GOOD if either camera fails.
+    """
+
+    _SS_IDLE     = ("QFrame { background: #111111; border: 1px solid #252525;"
+                    " border-radius: 4px; }")
+    _SS_GOOD     = ("QFrame { background: #141414; border: 1px solid #2e2e2e;"
+                    " border-radius: 4px; }")
+    _SS_NO_GOOD  = ("QFrame { background: #1c1c1c; border: 1px solid #3c3c3c;"
+                    " border-radius: 4px; }")
+    _LBL_SS      = "background: transparent; border: none;"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self.setStyleSheet(self._SS_IDLE)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 4, 10, 4)
+
+        tag = QLabel("Combined")
+        tag.setStyleSheet(self._LBL_SS + " color: #3a3a3a; font-size: 9px;")
+        row.addWidget(tag)
+        row.addStretch()
+
+        self._lbl = QLabel("—")
+        self._lbl.setStyleSheet(self._LBL_SS +
+                                " color: #444444; font-size: 18px; font-weight: bold;")
+        self._lbl.setAlignment(Qt.AlignCenter)
+        row.addWidget(self._lbl)
+        row.addStretch()
+
+    def set_combined_verdict(self, fail_states: list) -> None:
+        """Update banner from a list of bool fail flags (one per camera)."""
+        if any(fail_states):
+            self._lbl.setText("NG")
+            self._lbl.setStyleSheet(self._LBL_SS +
+                " color: #ff3333; font-size: 18px; font-weight: bold;")
+            self.setStyleSheet(self._SS_NO_GOOD)
+        else:
+            self._lbl.setText("OK")
+            self._lbl.setStyleSheet(self._LBL_SS +
+                " color: #33cc55; font-size: 18px; font-weight: bold;")
+            self.setStyleSheet(self._SS_GOOD)
+
+
+class OperatorWindow(QWidget):
+    """Full-screen operator monitoring window.
+
+    Layout
+    ──────
+    Left  (stretch=4) : 2×2 camera grid
+      Column 0 : original live frame (no overlay)
+      Column 1 : inspection overlay + OK/NG verdict
+      Row 0    : Camera 1
+      Row 1    : Camera 2
+
+    Right (fixed 270 px) : NG-image history per camera +
+                           consecutive-NG warning slider +
+                           Exit button.
+    """
+
+    _NG_W       = 72
+    _NG_H       = 54
+    _REFRESH_MS = 300   # live-frame refresh interval (ms)
+    _MAX_NG     = 60    # max NG thumbnails per camera
+
+    def __init__(self,
+                 cam1_panel, cam2_panel,
+                 engine1, ok1: list, ng1: list, threshold1: float,
+                 engine2, ok2: list, ng2: list, threshold2: float,
+                 parent=None):
+        super().__init__(parent, Qt.Window)
+        self.setWindowTitle("Operator Mode")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setStyleSheet("QWidget { background: #080808; color: #cccccc; }")
+
+        self._cam_panels = [cam1_panel, cam2_panel]
+        self._engines    = [engine1,    engine2]
+        self._ok_banks   = [ok1, ok2]
+        self._ng_banks   = [ng1, ng2]
+        self._thresholds = [threshold1, threshold2]
+        self._consec_ng  = [0, 0]
+        self._fail_states = [False, False]   # tracks latest verdict per camera
+        self._workers    = [None, None]
+
+        # self-test state
+        self._test_phase        = 0    # 0=idle, 1=OK-phase, 2=NG-phase
+        self._test_ok_count     = 0    # Good inspections seen in phase 1
+        self._test_ng_count     = 0    # No-Good inspections seen in phase 2
+        _GOOD_TARGET  = 60
+        _NG_TARGET    = 5
+        self._TEST_GOOD_TARGET  = _GOOD_TARGET
+        self._TEST_NG_TARGET    = _NG_TARGET
+
+        self._build_ui()
+        self._start_workers()
+        # auto-start sequence the moment operator mode opens
+        self._run_self_test()
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.timeout.connect(self._refresh_originals)
+        self._refresh_timer.start(self._REFRESH_MS)
+
+    # ── UI construction ───────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+
+        # ── left: camera grid ──────────────────────────────────────────
+        left_w = QWidget()
+        lv = QVBoxLayout(left_w)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(6)
+
+        hdr = QLabel("  \u25cf  OPERATOR MODE")
+        hdr.setStyleSheet("font-size: 15px; font-weight: bold; color: #888888;"
+                          " letter-spacing: 4px;")
+        lv.addWidget(hdr)
+
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for col, txt in enumerate(["Original (Live)", "Inspection Result"]):
+            lbl = QLabel(txt)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet("color: #555555; font-size: 10px;")
+            grid.addWidget(lbl, 0, col)
+
+        self._orig_panels: list = []
+        self._insp_panels: list = []
+
+        # Column 1 (inspection) uses a vertical container so we can insert
+        # the combined verdict banner between the two camera rows.
+        self._insp_col_frame = QFrame()
+        self._insp_col_frame.setStyleSheet(
+            "QFrame { background: transparent; border: 2px solid #2a2a2a;"
+            " border-radius: 5px; }"
+        )
+        insp_col_v = QVBoxLayout(self._insp_col_frame)
+        insp_col_v.setContentsMargins(4, 4, 4, 4)
+        insp_col_v.setSpacing(4)
+
+        for row, cam_id in enumerate([1, 2]):
+            orig = _OperatorCamPanel(f"Camera {cam_id}  —  Live")
+            insp = _OperatorCamPanel(f"Camera {cam_id}  —  Inspection")
+            self._orig_panels.append(orig)
+            self._insp_panels.append(insp)
+            grid.addWidget(orig, row + 1, 0)
+            grid.setRowStretch(row + 1, 1)
+            insp_col_v.addWidget(insp, stretch=1)
+            if row == 0:
+                self._combined_banner = _CombinedVerdictBanner()
+                insp_col_v.addWidget(self._combined_banner, stretch=0)
+
+        grid.addWidget(self._insp_col_frame, 1, 1, 2, 1)  # span both camera rows
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        lv.addLayout(grid, stretch=1)
+
+        self._stats_lbl = QLabel("Waiting for inspection\u2026")
+        self._stats_lbl.setStyleSheet("color: #555555; font-size: 10px;")
+        lv.addWidget(self._stats_lbl)
+
+        root.addWidget(left_w, stretch=4)
+
+        # ── right: NG history + controls ───────────────────────────────
+        right_w = QFrame()
+        right_w.setFrameShape(QFrame.StyledPanel)
+        right_w.setFixedWidth(270)
+        right_w.setStyleSheet("QFrame { background: #0c0c0c; border: 1px solid #1e1e1e;"
+                              " border-radius: 5px; }")
+        rv = QVBoxLayout(right_w)
+        rv.setContentsMargins(10, 10, 10, 10)
+        rv.setSpacing(6)
+
+        ng_hdr = QLabel("NG History")
+        ng_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #aaaaaa;")
+        rv.addWidget(ng_hdr)
+
+        self._ng_lists: list = []
+        for i, cam_id in enumerate([1, 2]):
+            cam_lbl = QLabel(f"\u25b8  Camera {cam_id}")
+            cam_lbl.setStyleSheet("color: #888888; font-size: 10px; font-weight: bold;")
+            rv.addWidget(cam_lbl)
+            ng_list = QListWidget()
+            ng_list.setViewMode(QListWidget.IconMode)
+            ng_list.setIconSize(QSize(self._NG_W, self._NG_H))
+            ng_list.setFixedHeight(128)
+            ng_list.setResizeMode(QListWidget.Adjust)
+            ng_list.setMovement(QListWidget.Static)
+            ng_list.setStyleSheet(
+                "QListWidget { background: #1a1a1a; border: 1px solid #333333; }"
+                "QListWidget::item { color: #888888; font-size: 8px; }"
+            )
+            rv.addWidget(ng_list)
+            self._ng_lists.append(ng_list)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #2a2a2a;")
+        rv.addWidget(sep)
+
+        warn_hdr = QLabel("Consecutive NG Warning")
+        warn_hdr.setStyleSheet("font-size: 10px; font-weight: bold; color: #aaaaaa;")
+        rv.addWidget(warn_hdr)
+
+        self._consec_val_lbl = QLabel("Threshold:  5")
+        self._consec_val_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        rv.addWidget(self._consec_val_lbl)
+
+        self._consec_slider = QSlider(Qt.Horizontal)
+        self._consec_slider.setRange(1, 50)
+        self._consec_slider.setValue(5)
+        self._consec_slider.setTickInterval(5)
+        self._consec_slider.setTickPosition(QSlider.TicksBelow)
+        self._consec_slider.valueChanged.connect(self._on_threshold_changed)
+        rv.addWidget(self._consec_slider)
+
+        self._consec_status = QLabel("")
+        self._consec_status.setStyleSheet("color: #bbbbbb; font-size: 9px;")
+        self._consec_status.setWordWrap(True)
+        rv.addWidget(self._consec_status)
+
+        sep_plot = QFrame()
+        sep_plot.setFrameShape(QFrame.HLine)
+        sep_plot.setStyleSheet("color: #2a2a2a;")
+        rv.addWidget(sep_plot)
+
+        plot_hdr = QLabel("Quality & NG History")
+        plot_hdr.setStyleSheet("font-size: 10px; font-weight: bold; color: #aaaaaa;")
+        rv.addWidget(plot_hdr)
+
+        self._plots: list = []
+        for cam_id in [1, 2]:
+            lbl = QLabel(f"\u25b8  Camera {cam_id}")
+            lbl.setStyleSheet("color: #888888; font-size: 9px;")
+            rv.addWidget(lbl)
+            plot = _OpPlot(f"Cam {cam_id}  — quality (0–1)  \u25cf red = NG")
+            rv.addWidget(plot)
+            self._plots.append(plot)
+
+        sep_prev = QFrame()
+        sep_prev.setFrameShape(QFrame.HLine)
+        sep_prev.setStyleSheet("color: #2a2a2a;")
+        rv.addWidget(sep_prev)
+
+        prev_hdr = QLabel("Defect Preview  (click NG thumbnail)")
+        prev_hdr.setStyleSheet("font-size: 10px; font-weight: bold; color: #aaaaaa;")
+        rv.addWidget(prev_hdr)
+
+        self._preview_lbl = QLabel("No selection")
+        self._preview_lbl.setFixedHeight(160)
+        self._preview_lbl.setAlignment(Qt.AlignCenter)
+        self._preview_lbl.setStyleSheet(
+            "background: #0a0a0a; color: #555555; font-size: 9px;"
+        )
+        rv.addWidget(self._preview_lbl)
+
+        rv.addStretch()
+
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.HLine)
+        sep2.setStyleSheet("color: #2a2a2a;")
+        rv.addWidget(sep2)
+
+        # status label kept as attribute for internal state updates but not shown
+        self._test_status_lbl = QLabel()
+
+        self._test_btn = QPushButton("▶  Run Self-Test")
+        self._test_btn.setMinimumHeight(30)
+        self._test_btn.setStyleSheet(
+            "QPushButton { background: #1a1a2e; color: #8888cc;"
+            " border: 1px solid #333366; border-radius: 4px; font-size: 10px; }"
+            "QPushButton:hover { background: #22224a; }"
+            "QPushButton:disabled { color: #444466; }"
+        )
+        self._test_btn.clicked.connect(self._run_self_test)
+        rv.addWidget(self._test_btn)
+
+        sep_exit = QFrame()
+        sep_exit.setFrameShape(QFrame.HLine)
+        sep_exit.setStyleSheet("color: #2a2a2a;")
+        rv.addWidget(sep_exit)
+
+        exit_btn = QPushButton("Exit Operator Mode")
+        exit_btn.setMinimumHeight(36)
+        exit_btn.setStyleSheet(
+            "QPushButton { background: #1e1e1e; color: #cccccc;"
+            " border: 1px solid #444444; border-radius: 4px; font-weight: bold; }"
+            "QPushButton:hover { background: #2a2a2a; }"
+        )
+        exit_btn.clicked.connect(self.close)
+        rv.addWidget(exit_btn)
+
+        for ng_list in self._ng_lists:
+            ng_list.itemClicked.connect(self._on_ng_item_clicked)
+
+        root.addWidget(right_w, stretch=0)
+
+    # ── workers ───────────────────────────────────────────────────────
+
+    def _start_workers(self) -> None:
+        for i in range(2):
+            if (self._engines[i] is None
+                    or not getattr(self._engines[i], "trained", False)
+                    or not self._ok_banks[i]):
+                continue
+            w = _AutoInspectWorker(
+                self._engines[i],
+                list(self._ok_banks[i]),
+                list(self._ng_banks[i]),
+                self._thresholds[i],
+                parent=self,
+            )
+            cam_idx = i
+            w.result_ready.connect(
+                lambda raw, ov, q, fail, lbl, idx=cam_idx:
+                    self._on_result(idx, raw, ov, q, fail, lbl)
+            )
+            w.start()
+            self._workers[i] = w
+
+    # ── periodic live-frame refresh ───────────────────────────────────
+
+    def _refresh_originals(self) -> None:
+        for i, panel in enumerate(self._cam_panels):
+            img = panel.original_image
+            if img is not None:
+                self._orig_panels[i].set_image(img)
+
+    # ── inspection result handler ─────────────────────────────────────
+
+    def _on_result(self, cam_idx: int, raw, overlay, quality: float,
+                   is_fail: bool, label: str) -> None:
+        # Show raw sample in live panel when no real camera feed is available
+        if self._cam_panels[cam_idx].original_image is None:
+            self._orig_panels[cam_idx].set_image(raw)
+        self._insp_panels[cam_idx].set_image(overlay)
+        self._insp_panels[cam_idx].set_verdict(quality, is_fail, label)
+
+        # Update combined verdict banner and inspection column border
+        self._fail_states[cam_idx] = is_fail
+        self._combined_banner.set_combined_verdict(self._fail_states)
+        if any(self._fail_states):
+            self._insp_col_frame.setStyleSheet(
+                "QFrame { background: transparent; border: 4px solid #ff3333;"
+                " border-radius: 5px; }"
+            )
+        else:
+            self._insp_col_frame.setStyleSheet(
+                "QFrame { background: transparent; border: 2px solid #2a2a2a;"
+                " border-radius: 5px; }"
+            )
+
+        # Consecutive NG tracking
+        if is_fail:
+            self._consec_ng[cam_idx] += 1
+        else:
+            self._consec_ng[cam_idx] = 0
+            self._insp_panels[cam_idx].stop_pulse()
+
+        threshold = self._consec_slider.value()
+        if is_fail and self._consec_ng[cam_idx] >= threshold:
+            self._insp_panels[cam_idx].start_pulse()
+            if self._test_phase == 2:
+                self._on_test_threshold_hit()
+
+        # Self-test phase transitions (count-based, driven per any camera result)
+        if self._test_phase == 1 and not is_fail:
+            self._test_ok_count += 1
+            self._test_status_lbl.setText(
+                f"Phase 1/2: Good-only — {self._test_ok_count} / {self._TEST_GOOD_TARGET}"
+            )
+            if self._test_ok_count >= self._TEST_GOOD_TARGET:
+                self._on_test_phase2()
+        elif self._test_phase == 2 and is_fail:
+            self._test_ng_count += 1
+            self._test_status_lbl.setText(
+                f"Phase 2/2: No Good-only — {self._test_ng_count} / {self._TEST_NG_TARGET}"
+            )
+
+        # Warning label
+        alerts = [
+            f"Camera {i + 1}: {n} consecutive NG"
+            for i, n in enumerate(self._consec_ng) if n >= threshold
+        ]
+        self._consec_status.setText("  \u2022  ".join(alerts) if alerts else "")
+
+        # Add thumbnail to NG history
+        if is_fail:
+            self._add_ng_thumb(cam_idx, raw, overlay, quality)
+
+        # Feed quality graph
+        self._plots[cam_idx].append(quality, is_fail)
+
+        self._stats_lbl.setText(
+            f"Cam1 consec NG: {self._consec_ng[0]}"
+            f"   \u2502   Cam2 consec NG: {self._consec_ng[1]}"
+        )
+
+    def _add_ng_thumb(self, cam_idx: int, raw: np.ndarray,
+                      bgr: np.ndarray, quality: float) -> None:
+        ng_list = self._ng_lists[cam_idx]
+        if ng_list.count() >= self._MAX_NG:
+            ng_list.takeItem(0)
+        tw, th = self._NG_W, self._NG_H
+        rgb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA),
+                           cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888)
+        item = QListWidgetItem(QIcon(QPixmap.fromImage(qimg)),
+                               f"NG {quality * 100:.0f}%")
+        item.setSizeHint(QSize(tw + 8, th + 18))
+        # Store the raw (no-overlay) image for the defect preview
+        item.setData(Qt.UserRole, raw.copy() if raw is not None else bgr.copy())
+        ng_list.addItem(item)
+        ng_list.scrollToBottom()
+
+    def _on_ng_item_clicked(self, item) -> None:
+        """Show the raw (no-overlay) defect image in the preview panel."""
+        raw = item.data(Qt.UserRole)
+        if raw is None:
+            return
+        pw = max(self._preview_lbl.width(), 120)
+        ph = max(self._preview_lbl.height(), 90)
+        h, w = raw.shape[:2]
+        scale = min(pw / w, ph / h)
+        nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+        rgb = cv2.cvtColor(
+            cv2.resize(raw, (nw, nh), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2RGB,
+        )
+        qimg = QImage(rgb.data.tobytes(), nw, nh, rgb.strides[0], QImage.Format_RGB888)
+        self._preview_lbl.setText("")
+        self._preview_lbl.setPixmap(QPixmap.fromImage(qimg))
+
+    def _on_threshold_changed(self, value: int) -> None:
+        self._consec_val_lbl.setText(f"Threshold:  {value}")
+        for i, n in enumerate(self._consec_ng):
+            if n >= value:
+                self._insp_panels[i].start_pulse()
+            else:
+                self._insp_panels[i].stop_pulse()
+
+    # ── self-test ─────────────────────────────────────────────────────
+
+    def _run_self_test(self) -> None:
+        """Phase 1: force Good-only for 60 inspections, then phase 2: No Good-only
+        until the consecutive-NG threshold is reached, then stop with red alert."""
+        # Require at least one active worker with an NG bank for phase 2
+        has_ng = any(w is not None and w._ng for w in self._workers)
+        if not has_ng:
+            self._test_status_lbl.setText(
+                "⚠  No NG images loaded — cannot run test."
+            )
+            self._test_status_lbl.setStyleSheet("color: #cc7700; font-size: 9px;")
+            return
+
+        self._test_phase    = 1
+        self._test_ok_count = 0
+        self._test_ng_count = 0
+        self._test_btn.setEnabled(False)
+
+        # Reset consecutive NG state and plots
+        self._consec_ng = [0, 0]
+        for panel in self._insp_panels:
+            panel.stop_pulse()
+        for plot in self._plots:
+            plot.clear()
+
+        for w in self._workers:
+            if w is not None:
+                w.set_force_source("ok")
+
+        self._test_status_lbl.setText(
+            f"Phase 1/2: Good-only — 0 / {self._TEST_GOOD_TARGET}"
+        )
+        self._test_status_lbl.setStyleSheet("color: #8888cc; font-size: 9px;")
+
+    def _on_test_phase2(self) -> None:
+        """Phase 2: switch all workers to NG-only for 10 inspections."""
+        if self._test_phase != 1:
+            return
+        self._test_phase    = 2
+        self._test_ng_count = 0
+        self._consec_ng     = [0, 0]
+        for w in self._workers:
+            if w is not None:
+                w.set_force_source("ng")
+        self._test_status_lbl.setText(
+            f"Phase 2/2: No Good-only — 0 / {self._TEST_NG_TARGET}"
+        )
+        self._test_status_lbl.setStyleSheet("color: #cc8833; font-size: 9px;")
+
+    def _on_test_threshold_hit(self) -> None:
+        """Threshold reached during phase 2: stop all inspection, flash red background."""
+        if self._test_phase != 2:
+            return
+        self._test_phase = 0
+        # Stop workers — last No Good image stays frozen in the panels
+        for w in self._workers:
+            if w is not None:
+                w.request_stop()
+        # Red alert background
+        self.setStyleSheet(
+            "QWidget { background: #cc0000; color: #ffffff; }"
+        )
+        threshold = self._consec_slider.value()
+        self._test_status_lbl.setText(
+            f"⛔  ALERT — {threshold}× consecutive No Good threshold reached!"
+        )
+        self._test_status_lbl.setStyleSheet(
+            "color: #ff4444; font-size: 9px; font-weight: bold;"
+        )
+        self._test_btn.setEnabled(True)
+
+    # ── cleanup ───────────────────────────────────────────────────────
+
+    def closeEvent(self, event) -> None:
+        self._refresh_timer.stop()
+        for w in self._workers:
+            if w is not None:
+                w.request_stop()
+                w.wait(600)
+        super().closeEvent(event)
+
+
+# ──────────────────────────────────────────────────────────────────────
 
 class SettingsPanel(QWidget):
     def __init__(self, camera1_panel, camera2_panel, parent=None):
@@ -2630,6 +4623,7 @@ class SettingsPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         def _scroll(widget):
             scroll = QScrollArea()
@@ -2687,9 +4681,57 @@ class SettingsPanel(QWidget):
         camera1_panel.image_loaded.connect(self._on_frame_loaded)
         camera2_panel.image_loaded.connect(self._on_frame_loaded)
 
+        self._operator_window = None
+        self.cam1_tab.siad_tab.operator_mode_requested.connect(self._open_operator_window)
+        self.cam2_tab.siad_tab.operator_mode_requested.connect(self._open_operator_window)
+        self.cam1_tab.miad_tab.operator_mode_requested.connect(self._open_operator_miad_window)
+        self.cam2_tab.miad_tab.operator_mode_requested.connect(self._open_operator_miad_window)
+
     def _on_dual_mode_changed(self, mode: str):
         self._dual_live_enabled = mode == "dual-auto"
         self._update_trigger_preview_mode()
+
+    def _open_operator_window(self) -> None:
+        """Open (or raise) the Operator Mode monitoring window."""
+        if self._operator_window is not None:
+            self._operator_window.raise_()
+            self._operator_window.activateWindow()
+            return
+        st1 = self.cam1_tab.siad_tab
+        st2 = self.cam2_tab.siad_tab
+        self._operator_window = OperatorWindow(
+            self._camera1_panel, self._camera2_panel,
+            st1.get_engine(), list(st1._samples), list(st1._ng_samples), st1.get_threshold(),
+            st2.get_engine(), list(st2._samples), list(st2._ng_samples), st2.get_threshold(),
+            parent=self,
+        )
+        top = self.window()
+        self._operator_window.resize(top.size())
+        self._operator_window.destroyed.connect(
+            lambda: setattr(self, "_operator_window", None)
+        )
+        self._operator_window.show()
+
+    def _open_operator_miad_window(self) -> None:
+        """Open (or raise) the Operator Mode monitoring window using AnomalyDINO engines."""
+        if self._operator_window is not None:
+            self._operator_window.raise_()
+            self._operator_window.activateWindow()
+            return
+        mt1 = self.cam1_tab.miad_tab
+        mt2 = self.cam2_tab.miad_tab
+        self._operator_window = OperatorWindow(
+            self._camera1_panel, self._camera2_panel,
+            mt1.get_engine(), list(mt1._samples), list(mt1._ng_samples), mt1.get_threshold(),
+            mt2.get_engine(), list(mt2._samples), list(mt2._ng_samples), mt2.get_threshold(),
+            parent=self,
+        )
+        top = self.window()
+        self._operator_window.resize(top.size())
+        self._operator_window.destroyed.connect(
+            lambda: setattr(self, "_operator_window", None)
+        )
+        self._operator_window.show()
 
     def _on_main_tab_changed(self, _index: int):
         self._update_trigger_preview_mode()

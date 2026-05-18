@@ -291,6 +291,24 @@ class MainWindow(QMainWindow):
         cs_layout = QVBoxLayout(cam_settings_widget)
         cs_layout.setContentsMargins(0, 0, 4, 0)
         cs_layout.setSpacing(12)
+
+        # Exit button — top-left of this panel, above camera hardware
+        _exit_btn = QPushButton(".")
+        _exit_btn.setFixedSize(24, 24)
+        _exit_btn.setToolTip("Close the application")
+        _exit_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #888888;"
+            " border: none; font-size: 16px; font-weight: bold; }"
+            "QPushButton:hover { color: #aaaaaa; }"
+            "QPushButton:pressed { color: #555555; }"
+        )
+        _exit_btn.clicked.connect(self.close)
+        _exit_row = QHBoxLayout()
+        _exit_row.setContentsMargins(0, 0, 0, 0)
+        _exit_row.addWidget(_exit_btn)
+        _exit_row.addStretch()
+        cs_layout.addLayout(_exit_row)
+
         self.hardware_panel1 = CameraHardwarePanel(1)
         self.hardware_panel2 = CameraHardwarePanel(2)
         cs_layout.addWidget(self.hardware_panel1)
