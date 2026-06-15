@@ -61,6 +61,60 @@ def _put(img, text, xy, color, scale=0.38, thickness=1):
     cv2.putText(img, text, xy, _FONT, scale, color, thickness, cv2.LINE_AA)
 
 
+def draw_anomaly_regions(
+    roi_view: np.ndarray,
+    amap: np.ndarray,
+    viz_style: str,
+    color: tuple = (0, 0, 255),
+    min_area: int = 40,
+    amap_thresh: int = 180,
+) -> None:
+    """Draw anomaly region markers on *roi_view* (in-place) based on *viz_style*.
+
+    Parameters
+    ----------
+    roi_view    : BGR crop (slice of the overlay) — modified in-place.
+    amap        : uint8 anomaly map, same H×W as roi_view.
+    viz_style   : one of 'heatmap', 'heatmap+contour', 'heatmap+ellipse',
+                  'heatmap+bbox', 'contour'.
+    color       : BGR colour for drawn shapes.
+    min_area    : minimum contour area (pixels) to draw.
+    amap_thresh : amap pixel value [0-255] above which a pixel is considered anomalous.
+    """
+    if viz_style == "heatmap":
+        return  # nothing extra to draw
+
+    # Resize amap to match roi_view exactly (may differ due to feature-map upsampling)
+    h, w = roi_view.shape[:2]
+    amap_rs = cv2.resize(amap, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    _, mask = cv2.threshold(amap_rs, amap_thresh, 255, cv2.THRESH_BINARY)
+    # Morphological close to merge nearby patches
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    if viz_style == "contour":
+        # Clear heatmap from roi_view before drawing — caller did not blend heatmap
+        pass  # heatmap blending is skipped in the caller for this style
+
+    for cnt in contours:
+        if cv2.contourArea(cnt) < min_area:
+            continue
+        if viz_style in ("heatmap+contour", "contour"):
+            cv2.drawContours(roi_view, [cnt], -1, color, 2)
+        elif viz_style == "heatmap+ellipse":
+            if len(cnt) >= 5:
+                ellipse = cv2.fitEllipse(cnt)
+                cv2.ellipse(roi_view, ellipse, color, 2)
+            else:
+                cv2.drawContours(roi_view, [cnt], -1, color, 2)
+        elif viz_style == "heatmap+bbox":
+            rx, ry, rw, rh = cv2.boundingRect(cnt)
+            cv2.rectangle(roi_view, (rx, ry), (rx + rw, ry + rh), color, 2)
+
+
 def _blend_mask(overlay, mask, color_bgr, alpha=0.45):
     tint = np.zeros_like(overlay)
     tint[mask > 0] = color_bgr
@@ -599,6 +653,7 @@ class VisionPipeline:
         rois: list,
         engine=None,
         threshold: float = 0.5,
+        viz_style: str = "heatmap",
     ) -> Tuple[Optional[np.ndarray], str, list]:
         """EfficientAD student-teacher anomaly detection on each active ROI.
 
@@ -607,6 +662,8 @@ class VisionPipeline:
         engine    : EfficientADEngine instance owned by SIADTab.
                     When None or not yet trained a placeholder overlay is shown.
         threshold : normalised anomaly score cutoff [0, 1].
+        viz_style : how to render anomaly regions — 'heatmap', 'heatmap+contour',
+                    'heatmap+ellipse', 'heatmap+bbox', or 'contour'.
         """
         if img is None or img.size == 0:
             return None, "No image loaded.", [None, None]
@@ -673,7 +730,13 @@ class VisionPipeline:
             heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
             heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
             roi_area = overlay[y1:y2, x1:x2]
-            cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+            if viz_style != "contour":
+                cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+
+            # ── anomaly region markers ──────────────────────────────
+            mark_color = _COL_FAIL if is_fail else (180, 255, 180)
+            draw_anomaly_regions(overlay[y1:y2, x1:x2], amap, viz_style,
+                                  color=mark_color)
 
             border = _COL_FAIL if is_fail else _COL_PASS
             cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)
@@ -758,6 +821,7 @@ class VisionPipeline:
         rois: list,
         engine=None,
         threshold: float = 0.5,
+        viz_style: str = "heatmap",
     ) -> Tuple[Optional[np.ndarray], str, list]:
         """AnomalyDINO: DINOv2 patch feature kNN anomaly detection.
 
@@ -766,6 +830,8 @@ class VisionPipeline:
         engine    : AnomalyDINOEngine owned by MIADTab.
                     When None or untrained a placeholder overlay is shown.
         threshold : normalised quality cutoff [0, 1].
+        viz_style : how to render anomaly regions — 'heatmap', 'heatmap+contour',
+                    'heatmap+ellipse', 'heatmap+bbox', or 'contour'.
         """
         if img is None or img.size == 0:
             return None, "No image loaded.", [None, None]
@@ -830,7 +896,13 @@ class VisionPipeline:
             heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
             heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
             roi_area = overlay[y1:y2, x1:x2]
-            cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+            if viz_style != "contour":
+                cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+
+            # ── anomaly region markers ───────────────────────────────
+            mark_color = _COL_FAIL if is_fail else (180, 255, 180)
+            draw_anomaly_regions(overlay[y1:y2, x1:x2], amap, viz_style,
+                                  color=mark_color)
 
             border = _COL_FAIL if is_fail else _COL_PASS
             cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)

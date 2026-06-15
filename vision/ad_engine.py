@@ -185,6 +185,10 @@ class EfficientADEngine:
         self._ok_score_ref: Optional[float] = None   # mean raw OK MSE at best epoch
         self._ng_score_ref: Optional[float] = None   # mean raw NG MSE at best epoch (or None)
 
+        # Global heatmap normalization bounds (pixel-level, set after training)
+        self._amap_low:  Optional[float] = None   # 1st-pct of OK pixel MSE values
+        self._amap_high: Optional[float] = None   # 99th-pct of NG (or 3× OK) pixel MSE values
+
     # ── read-only properties ─────────────────────────────────────────
 
     @property
@@ -499,6 +503,32 @@ class EfficientADEngine:
         self._ok_score_ref    = best_ok_ref if best_ok_ref > 0.0 else None
         self._ng_score_ref    = best_ng_ref
 
+        # ── Compute global heatmap normalization bounds ───────────────────
+        ok_pixels_list: List[np.ndarray] = []
+        with torch.no_grad():
+            for t in tensors:
+                t_feat = (self._teacher(t) - self._feat_mean) / self._feat_std
+                s_feat = (self._student(t) - self._feat_mean) / self._feat_std
+                dist = (t_feat - s_feat).pow(2).mean(dim=1).squeeze(0)
+                ok_pixels_list.append(dist.cpu().numpy().flatten())
+        ok_all = np.concatenate(ok_pixels_list)
+        amap_low = float(np.percentile(ok_all, 1))
+        if ng_tensors:
+            ng_pixels_list: List[np.ndarray] = []
+            with torch.no_grad():
+                for t in ng_tensors:
+                    t_feat = (self._teacher(t) - self._feat_mean) / self._feat_std
+                    s_feat = (self._student(t) - self._feat_mean) / self._feat_std
+                    dist = (t_feat - s_feat).pow(2).mean(dim=1).squeeze(0)
+                    ng_pixels_list.append(dist.cpu().numpy().flatten())
+            amap_high = float(np.percentile(np.concatenate(ng_pixels_list), 99))
+        else:
+            # No NG images: use p99.9 of OK pixels — captures genuine edge/texture
+            # outliers in good images so they don't clip to red at inference
+            amap_high = float(np.percentile(ok_all, 99.9))
+        self._amap_low  = amap_low
+        self._amap_high = max(amap_high, amap_low + 1e-6)
+
         return best_state or {}, best_quality, best_epoch
 
     def save_with_meta(
@@ -528,6 +558,8 @@ class EfficientADEngine:
                 "best_accuracy": best_accuracy,
                 "ok_score_ref":  self._ok_score_ref,
                 "ng_score_ref":  self._ng_score_ref,
+                "amap_low":      self._amap_low,
+                "amap_high":     self._amap_high,
             },
             path,
         )
@@ -567,9 +599,16 @@ class EfficientADEngine:
         dist_np = dist.cpu().numpy()
         raw_score = float(dist_np.mean())   # mean per-pixel MSE
 
-        # ── Anomaly map: per-image normalization for visual clarity ──
-        d_min, d_max = float(dist_np.min()), float(dist_np.max())
-        norm  = (dist_np - d_min) / (d_max - d_min + 1e-8)
+        # ── Anomaly map: global normalization (consistent scale across images) ──
+        if self._amap_low is not None and self._amap_high is not None:
+            norm = np.clip(
+                (dist_np - self._amap_low) / (self._amap_high - self._amap_low + 1e-8),
+                0.0, 1.0,
+            )
+        else:
+            # Legacy fallback for models trained before global calibration
+            d_min, d_max = float(dist_np.min()), float(dist_np.max())
+            norm = (dist_np - d_min) / (d_max - d_min + 1e-8)
 
         # ── Quality score: calibrated against training distribution ──
         if self._ok_score_ref is not None:
@@ -601,6 +640,8 @@ class EfficientADEngine:
                 "n_epochs":       self._n_epochs_done,
                 "ok_score_ref":   self._ok_score_ref,
                 "ng_score_ref":   self._ng_score_ref,
+                "amap_low":       self._amap_low,
+                "amap_high":      self._amap_high,
             },
             path,
         )
@@ -619,6 +660,8 @@ class EfficientADEngine:
         self._n_epochs_done   = ckpt.get("n_epochs", 0)
         self._ok_score_ref    = ckpt.get("ok_score_ref", None)
         self._ng_score_ref    = ckpt.get("ng_score_ref", None)
+        self._amap_low        = ckpt.get("amap_low",  None)
+        self._amap_high       = ckpt.get("amap_high", None)
 
     # ── private helpers ──────────────────────────────────────────────
 

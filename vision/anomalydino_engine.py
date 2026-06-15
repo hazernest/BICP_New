@@ -213,7 +213,9 @@ class AnomalyDINOEngine:
         is_fail   = quality < threshold
 
         # Scale to uint8 for colormap rendering
-        vis_ceil  = self._normalizer / 4.0
+        # Use the full normalizer as ceiling so OK patches (at ~p95/normalizer)
+        # stay cool/blue; only scores approaching the fail boundary turn red.
+        vis_ceil  = self._normalizer
         amap_u8   = np.clip(amap_float / max(vis_ceil, 1e-9) * 255, 0, 255).astype(np.uint8)
 
         return amap_u8, quality, is_fail

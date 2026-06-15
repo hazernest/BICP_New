@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vision.pipeline import VisionPipeline
+from vision.pipeline import VisionPipeline, draw_anomaly_regions
 _AD_ENGINE_ERR = None
 try:
     from vision.ad_engine import (
@@ -1466,12 +1466,14 @@ class _AutoInspectWorker(QThread):
 
     _INTERVAL_MS = 250   # pause between inspections (ms)
 
-    def __init__(self, engine, ok_samples, ng_samples, threshold, parent=None):
+    def __init__(self, engine, ok_samples, ng_samples, threshold,
+                 viz_style: str = "heatmap", parent=None):
         super().__init__(parent)
         self._engine    = engine
         self._ok           = ok_samples        # list of BGR ndarrays
         self._ng           = ng_samples        # list of BGR ndarrays (may be empty)
         self._threshold    = threshold
+        self._viz_style    = viz_style
         self._stop         = False
         self._force_source = "normal"   # 'normal' | 'ok' | 'ng'
 
@@ -1500,9 +1502,16 @@ class _AutoInspectWorker(QThread):
                 t0 = time.perf_counter()
                 amap, quality, is_fail = self._engine.predict(img, self._threshold)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                # Heatmap overlay blended over the source image
+                # Build overlay according to selected viz style
                 colored = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
-                overlay = cv2.addWeighted(img, 0.55, colored, 0.45, 0)
+                if self._viz_style == "contour":
+                    overlay = img.copy()
+                else:
+                    overlay = cv2.addWeighted(img, 0.55, colored, 0.45, 0)
+                if self._viz_style != "heatmap":
+                    mark_color = (0, 60, 220) if is_fail else (180, 255, 180)
+                    draw_anomaly_regions(overlay, amap, self._viz_style,
+                                         color=mark_color)
                 # Result badge (top-left)
                 badge_color = (0, 60, 220) if is_fail else (0, 180, 60)
                 result_text = f"[{label}]  {quality * 100:.1f}%  {'FAIL' if is_fail else 'PASS'}"
@@ -1826,6 +1835,23 @@ class SIADTab(QWidget):
         self.sl_threshold.setToolTip(
             "Quality score above threshold = PASS, below = FAIL (0–100 maps to 0.00–1.00).")
         ig.addWidget(self.sl_threshold)
+        viz_row = QHBoxLayout()
+        viz_lbl = QLabel("Anomaly display:")
+        viz_lbl.setStyleSheet("color: #bbbbbb; font-size: 10px;")
+        viz_row.addWidget(viz_lbl)
+        self._viz_combo = QComboBox()
+        for label, key in [
+            ("Heatmap only",            "heatmap"),
+            ("Heatmap + Contours",      "heatmap+contour"),
+            ("Heatmap + Ellipses",      "heatmap+ellipse"),
+            ("Heatmap + Bounding Box",  "heatmap+bbox"),
+            ("Contours only",           "contour"),
+        ]:
+            self._viz_combo.addItem(label, key)
+        self._viz_combo.setCurrentIndex(0)
+        self._viz_combo.setMinimumHeight(26)
+        viz_row.addWidget(self._viz_combo, 1)
+        ig.addLayout(viz_row)
         self.run_btn = QPushButton("\ud83d\udd0d  Run EfficientAD Inspection")
         self.run_btn.setObjectName("inspect_btn")
         self.run_btn.setMinimumHeight(34)
@@ -2215,6 +2241,7 @@ class SIADTab(QWidget):
             list(self._samples),
             list(self._ng_samples),
             float(self.sl_threshold.value() / 100.0),
+            viz_style=self._viz_combo.currentData(),
             parent=self,
         )
         self._auto_worker.result_ready.connect(self._on_auto_inspect_result)
@@ -2262,6 +2289,7 @@ class SIADTab(QWidget):
                 img, self.camera_panel.rois,
                 engine=self._engine,
                 threshold=self.sl_threshold.value() / 100.0,
+                viz_style=self._viz_combo.currentData(),
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000
             if result_img is not None:
@@ -2575,6 +2603,24 @@ class MIADTab(QWidget):
             "1 = 100 % (perfect) — lower = stricter detection."
         )
         ig.addWidget(self.sl_threshold)
+
+        viz_row = QHBoxLayout()
+        viz_lbl = QLabel("Anomaly display:")
+        viz_lbl.setStyleSheet("color: #bbbbbb; font-size: 10px;")
+        viz_row.addWidget(viz_lbl)
+        self._viz_combo = QComboBox()
+        for label, key in [
+            ("Heatmap only",           "heatmap"),
+            ("Heatmap + Contours",     "heatmap+contour"),
+            ("Heatmap + Ellipses",     "heatmap+ellipse"),
+            ("Heatmap + Bounding Box", "heatmap+bbox"),
+            ("Contours only",          "contour"),
+        ]:
+            self._viz_combo.addItem(label, key)
+        self._viz_combo.setCurrentIndex(0)
+        self._viz_combo.setMinimumHeight(26)
+        viz_row.addWidget(self._viz_combo, 1)
+        ig.addLayout(viz_row)
 
         self.run_btn = QPushButton("▶  Run AnomalyDINO")
         self.run_btn.setObjectName("inspect_btn")
@@ -3004,6 +3050,7 @@ class MIADTab(QWidget):
             list(self._samples),
             list(self._ng_samples),
             float(self.sl_threshold.value() / 100.0),
+            viz_style=self._viz_combo.currentData(),
             parent=self,
         )
         self._auto_worker.result_ready.connect(self._on_auto_inspect_result)
@@ -3051,6 +3098,7 @@ class MIADTab(QWidget):
                 img, self.camera_panel.rois,
                 engine=self._engine,
                 threshold=self.sl_threshold.value() / 100.0,
+                viz_style=self._viz_combo.currentData(),
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000
             if result_img is not None:
@@ -4154,6 +4202,7 @@ class OperatorWindow(QWidget):
                  cam1_panel, cam2_panel,
                  engine1, ok1: list, ng1: list, threshold1: float,
                  engine2, ok2: list, ng2: list, threshold2: float,
+                 viz_style: str = "heatmap",
                  parent=None):
         super().__init__(parent, Qt.Window)
         self.setWindowTitle("Operator Mode")
@@ -4165,7 +4214,8 @@ class OperatorWindow(QWidget):
         self._ok_banks   = [ok1, ok2]
         self._ng_banks   = [ng1, ng2]
         self._thresholds = [threshold1, threshold2]
-        self._consec_ng  = [0, 0]
+        self._viz_style  = viz_style
+        self._consec_ng  = [1, 1]
         self._fail_states = [False, False]   # tracks latest verdict per camera
         self._workers    = [None, None]
 
@@ -4397,6 +4447,7 @@ class OperatorWindow(QWidget):
                 list(self._ok_banks[i]),
                 list(self._ng_banks[i]),
                 self._thresholds[i],
+                viz_style=self._viz_style,
                 parent=self,
             )
             cam_idx = i
@@ -4447,7 +4498,7 @@ class OperatorWindow(QWidget):
             self._insp_panels[cam_idx].stop_pulse()
 
         threshold = self._consec_slider.value()
-        if is_fail and self._consec_ng[cam_idx] >= threshold:
+        if is_fail or self._consec_ng[cam_idx] >= threshold:
             self._insp_panels[cam_idx].start_pulse()
             if self._test_phase == 2:
                 self._on_test_threshold_hit()
@@ -4703,6 +4754,7 @@ class SettingsPanel(QWidget):
             self._camera1_panel, self._camera2_panel,
             st1.get_engine(), list(st1._samples), list(st1._ng_samples), st1.get_threshold(),
             st2.get_engine(), list(st2._samples), list(st2._ng_samples), st2.get_threshold(),
+            viz_style=st1._viz_combo.currentData(),
             parent=self,
         )
         top = self.window()
@@ -4724,6 +4776,7 @@ class SettingsPanel(QWidget):
             self._camera1_panel, self._camera2_panel,
             mt1.get_engine(), list(mt1._samples), list(mt1._ng_samples), mt1.get_threshold(),
             mt2.get_engine(), list(mt2._samples), list(mt2._ng_samples), mt2.get_threshold(),
+            viz_style=mt1._viz_combo.currentData(),
             parent=self,
         )
         top = self.window()
