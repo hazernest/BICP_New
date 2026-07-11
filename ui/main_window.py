@@ -7,7 +7,8 @@ from PyQt5.QtWidgets import (
     QSplitter, QLabel, QFrame, QGroupBox, QScrollArea,
     QCheckBox, QComboBox, QPushButton, QTabWidget, QSlider, QSpinBox,
 )
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
+import numpy as np
 
 from ui.camera_panel import CameraPanel
 from ui.settings_panel import SettingsPanel
@@ -19,9 +20,36 @@ from vision.china_vision_sdk import (
 )
 
 
+class _FrameGrabWorker(QThread):
+    """Background thread that continuously calls read_frame() on the hardware camera.
+
+    In hardware trigger mode read_frame() blocks until a frame arrives (or times out
+    after 200 ms). Running this off the main thread keeps the UI fully responsive.
+    """
+    frame_ready = pyqtSignal(object)   # emits np.ndarray
+    error       = pyqtSignal(str)
+
+    def __init__(self, camera: ChinaVisionCamera, parent=None):
+        super().__init__(parent)
+        self._camera = camera
+        self._stop = False
+
+    def request_stop(self):
+        self._stop = True
+
+    def run(self):
+        while not self._stop:
+            try:
+                frame = self._camera.read_frame()
+            except ChinaVisionError as exc:
+                self.error.emit(str(exc))
+                break
+            if frame is not None:
+                self.frame_ready.emit(frame)
+
+
 class CameraHardwarePanel(QGroupBox):
     hardware_toggled = pyqtSignal(int, bool)
-    continuous_toggled = pyqtSignal(int, bool)
     selection_changed = pyqtSignal(int)
     refresh_requested = pyqtSignal()
     capture_requested = pyqtSignal(int)
@@ -39,10 +67,36 @@ class CameraHardwarePanel(QGroupBox):
         self.hardware_toggle.setToolTip("Use the ChinaVision MV-34GC-GE hardware camera for this panel.")
         layout.addWidget(self.hardware_toggle)
 
-        self.continuous_toggle = QCheckBox("Continuous Capture (External Trigger)")
-        self.continuous_toggle.setToolTip("Required mode: continuously poll camera so externally triggered frames are received immediately.")
-        self.continuous_toggle.setChecked(True)
-        layout.addWidget(self.continuous_toggle)
+        # Trigger settings
+        trigger_label = QLabel("Hardware Trigger Settings")
+        trigger_label.setStyleSheet("color: #cccccc; font-weight: bold; font-size: 11px;")
+        layout.addWidget(trigger_label)
+
+        trigger_delay_row = QHBoxLayout()
+        trigger_delay_row.setSpacing(6)
+        trigger_delay_label = QLabel("Delay (us):")
+        trigger_delay_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        trigger_delay_label.setFixedWidth(65)
+        self.trigger_delay_spin = QSpinBox()
+        self.trigger_delay_spin.setRange(0, 1000000)
+        self.trigger_delay_spin.setValue(0)
+        self.trigger_delay_spin.setToolTip("Trigger delay in microseconds (0 = immediate)")
+        trigger_delay_row.addWidget(trigger_delay_label)
+        trigger_delay_row.addWidget(self.trigger_delay_spin)
+        layout.addLayout(trigger_delay_row)
+
+        trigger_interval_row = QHBoxLayout()
+        trigger_interval_row.setSpacing(6)
+        trigger_interval_label = QLabel("Interval (us):")
+        trigger_interval_label.setStyleSheet("color: #aaaaaa; font-size: 10px;")
+        trigger_interval_label.setFixedWidth(65)
+        self.trigger_interval_spin = QSpinBox()
+        self.trigger_interval_spin.setRange(0, 10000000)
+        self.trigger_interval_spin.setValue(0)
+        self.trigger_interval_spin.setToolTip("Minimum interval between triggers in microseconds (0 = no minimum)")
+        trigger_interval_row.addWidget(trigger_interval_label)
+        trigger_interval_row.addWidget(self.trigger_interval_spin)
+        layout.addLayout(trigger_interval_row)
 
         ip_label = QLabel("Camera IP")
         ip_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
@@ -79,7 +133,6 @@ class CameraHardwarePanel(QGroupBox):
         layout.addStretch()
 
         self.hardware_toggle.toggled.connect(self._emit_hardware_toggled)
-        self.continuous_toggle.toggled.connect(self._emit_continuous_toggled)
         self.device_combo.currentIndexChanged.connect(self._emit_selection_changed)
         self.refresh_btn.clicked.connect(self.refresh_requested.emit)
         self.capture_btn.clicked.connect(self._emit_capture_requested)
@@ -104,8 +157,8 @@ class CameraHardwarePanel(QGroupBox):
     def is_hardware_enabled(self) -> bool:
         return self.hardware_toggle.isChecked()
 
-    def is_continuous_enabled(self) -> bool:
-        return self.continuous_toggle.isChecked()
+    def is_software_trigger_enabled(self) -> bool:
+        return self.software_trigger_toggle.isChecked()
 
     def set_status(self, text: str):
         self.status_label.setText(text)
@@ -130,9 +183,6 @@ class CameraHardwarePanel(QGroupBox):
 
     def _emit_hardware_toggled(self, checked: bool):
         self.hardware_toggled.emit(self.camera_id, checked)
-
-    def _emit_continuous_toggled(self, checked: bool):
-        self.continuous_toggled.emit(self.camera_id, checked)
 
     def _emit_selection_changed(self, _index: int):
         self.selection_changed.emit(self.camera_id)
@@ -275,9 +325,7 @@ class MainWindow(QMainWindow):
         self._active_camera_id = None
         self._active_hardware = None
         self._continuous_camera_id = None
-        self._capture_timer = QTimer(self)
-        self._capture_timer.setInterval(60)
-        self._capture_timer.timeout.connect(self._poll_hardware_frame)
+        self._grab_worker: _FrameGrabWorker = None
         self._recording_writers = {1: None, 2: None}
         self._recording_paths = {1: None, 2: None}
         project_root = Path(__file__).resolve().parents[1]
@@ -292,7 +340,7 @@ class MainWindow(QMainWindow):
         cs_layout.setContentsMargins(0, 0, 4, 0)
         cs_layout.setSpacing(12)
 
-        # Exit button — top-left of this panel, above camera hardware
+        # Exit button - top-left of this panel, above camera hardware
         _exit_btn = QPushButton(".")
         _exit_btn.setFixedSize(24, 24)
         _exit_btn.setToolTip("Close the application")
@@ -398,11 +446,17 @@ class MainWindow(QMainWindow):
 
         for panel in self._hardware_panels.values():
             panel.hardware_toggled.connect(self._on_hardware_toggled)
-            panel.continuous_toggled.connect(self._on_continuous_toggled)
             panel.selection_changed.connect(self._on_device_selection_changed)
             panel.refresh_requested.connect(self.refresh_camera_devices)
             panel.capture_requested.connect(self._on_capture_requested)
             panel.record_toggled.connect(self._on_record_toggled)
+            # Connect trigger parameter changes
+            panel.trigger_delay_spin.valueChanged.connect(
+                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
+            )
+            panel.trigger_interval_spin.valueChanged.connect(
+                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
+            )
 
         for tab in self._cam_settings_tabs.values():
             tab.settings_changed.connect(self._on_basic_settings_changed)
@@ -411,6 +465,7 @@ class MainWindow(QMainWindow):
         self._update_cam_settings_tabs()
 
     def closeEvent(self, event):
+        self.settings.shutdown()
         self._stop_recording(1)
         self._stop_recording(2)
         self._stop_active_camera()
@@ -434,8 +489,7 @@ class MainWindow(QMainWindow):
 
     def _on_hardware_toggled(self, camera_id: int, enabled: bool):
         if enabled:
-            # External trigger workflow requires continuous polling while hardware is enabled.
-            self._hardware_panels[camera_id].continuous_toggle.setChecked(True)
+            # External trigger workflow: camera will be activated and waiting for triggers.
             other_id = 2 if camera_id == 1 else 1
             other_panel = self._hardware_panels[other_id]
             if other_panel.is_hardware_enabled():
@@ -450,22 +504,6 @@ class MainWindow(QMainWindow):
             self._hardware_panels[camera_id].set_status("Drag-and-drop mode enabled.")
             if self._active_camera_id == camera_id:
                 self._stop_active_camera()
-        self._update_cam_settings_tabs()
-
-    def _on_continuous_toggled(self, camera_id: int, enabled: bool):
-        if self._active_camera_id != camera_id:
-            return
-        if not enabled:
-            # Keep continuous capture always enabled for external-trigger cameras.
-            panel = self._hardware_panels[camera_id]
-            panel.continuous_toggle.blockSignals(True)
-            panel.continuous_toggle.setChecked(True)
-            panel.continuous_toggle.blockSignals(False)
-
-        self._continuous_camera_id = camera_id
-        self._capture_timer.start()
-        self._hardware_panels[camera_id].set_status("Continuous hardware streaming active (external trigger mode).")
-        self._camera_panels[camera_id].set_source_status("Hardware streaming active")
         self._update_cam_settings_tabs()
 
     def _on_device_selection_changed(self, camera_id: int):
@@ -506,13 +544,30 @@ class MainWindow(QMainWindow):
 
         self._active_camera_id = camera_id
         self._camera_panels[camera_id].set_hardware_enabled(True)
+        
+        # Apply trigger parameters from the left panel controls
+        panel = self._hardware_panels[camera_id]
+        try:
+            delay = panel.trigger_delay_spin.value()
+            interval = panel.trigger_interval_spin.value()
+            self._active_hardware.set_trigger_delay(delay)
+            self._active_hardware.set_trigger_interval(interval)
+        except ChinaVisionError as exc:
+            panel.set_status(f"Trigger parameter update failed: {exc}")
+        
         self._hardware_panels[camera_id].set_status(
             f"Connected to {device.display_name} via {device.host_ip or 'unknown host NIC'}."
         )
 
+        # Start background grab worker - read_frame() blocks until hardware trigger fires.
         self._continuous_camera_id = camera_id
-        self._capture_timer.start()
-        self._camera_panels[camera_id].set_source_status("Hardware streaming active")
+        self._grab_worker = _FrameGrabWorker(self._active_hardware, parent=self)
+        self._grab_worker.frame_ready.connect(self._on_frame_ready)
+        self._grab_worker.error.connect(
+            lambda msg: self._hardware_panels[camera_id].set_status(msg)
+        )
+        self._grab_worker.start()
+        self._camera_panels[camera_id].set_source_status("Waiting for hardware trigger")
         self._sync_tab_settings_from_camera(camera_id)
         self._update_cam_settings_tabs()
 
@@ -545,6 +600,21 @@ class MainWindow(QMainWindow):
             self._start_recording(camera_id)
         else:
             self._stop_recording(camera_id)
+
+    def _apply_trigger_parameters(self, camera_id: int) -> None:
+        """Apply trigger delay and interval settings from the left panel to the active camera."""
+        if self._active_camera_id != camera_id or self._active_hardware is None:
+            return
+        panel = self._hardware_panels[camera_id]
+        try:
+            delay = panel.trigger_delay_spin.value()
+            interval = panel.trigger_interval_spin.value()
+            self._active_hardware.set_trigger_delay(delay)
+            self._active_hardware.set_trigger_interval(interval)
+            print(f"[DEBUG] Camera {camera_id}: Updated trigger delay={delay}us, interval={interval}us")
+        except ChinaVisionError as exc:
+            print(f"[DEBUG] Camera {camera_id}: Failed to update trigger parameters - {exc}")
+            panel.set_status(f"Trigger parameter update failed: {exc}")
 
     def _save_capture_frame(self, camera_id: int, frame):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -618,28 +688,21 @@ class MainWindow(QMainWindow):
         selected_ip = self._hardware_panels[camera_id].selected_camera_ip()
         return next((device for device in self._devices if device.camera_ip == selected_ip), None)
 
-    def _grab_single_frame(self):
-        if self._active_hardware is None or self._active_camera_id is None:
+    def _on_frame_ready(self, frame):
+        """Called on the main thread when the grab worker receives a triggered frame."""
+        camera_id = self._active_camera_id
+        if camera_id is None:
             return
-        try:
-            frame = self._active_hardware.read_frame()
-        except ChinaVisionError as exc:
-            self._hardware_panels[self._active_camera_id].set_status(str(exc))
-            self._camera_panels[self._active_camera_id].set_source_status("Hardware read failed")
-            return
-        if frame is not None:
-            writer = self._recording_writers.get(self._active_camera_id)
-            if writer is not None:
-                writer.write(frame)
-            self._camera_panels[self._active_camera_id].set_frame(frame, emit_signal=True)
-
-    def _poll_hardware_frame(self):
-        if self._continuous_camera_id is None or self._active_camera_id != self._continuous_camera_id:
-            return
-        self._grab_single_frame()
+        writer = self._recording_writers.get(camera_id)
+        if writer is not None:
+            writer.write(frame)
+        self._camera_panels[camera_id].set_frame(frame, emit_signal=True)
 
     def _stop_active_camera(self):
-        self._capture_timer.stop()
+        if self._grab_worker is not None:
+            self._grab_worker.request_stop()
+            self._grab_worker.wait(600)
+            self._grab_worker = None
         self._continuous_camera_id = None
         if self._active_camera_id is not None:
             self._stop_recording(self._active_camera_id)

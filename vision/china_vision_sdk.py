@@ -62,7 +62,10 @@ class ChinaVisionCamera:
         self._frame_buffer = 0
         self._mono_camera = False
 
-    def open(self) -> None:
+    # Default config path — can be overridden per-instance
+    DEFAULT_CONFIG_PATH: str = r"D:\VScode\BICP Vision\BICP\cam.config"
+
+    def open(self, config_path: str = None) -> None:
         if self._handle:
             return
         try:
@@ -80,9 +83,24 @@ class ChinaVisionCamera:
             else self._mvsdk.CAMERA_MEDIA_TYPE_BGR8
         )
         self._mvsdk.CameraSetIspOutFormat(self._handle, pixel_format)
-        self._mvsdk.CameraSetTriggerMode(self._handle, 0)
-        self._mvsdk.CameraSetAeState(self._handle, 0)
-        self._mvsdk.CameraSetExposureTime(self._handle, 500)
+
+        # Load all camera parameters from config file if available.
+        # This applies the exact same settings used in ChinaVision software
+        # (exposure, gain, resolution, trigger mode, etc.).
+        cfg = config_path or self.DEFAULT_CONFIG_PATH
+        config_loaded = False
+        if cfg:
+            try:
+                self._mvsdk.CameraReadParameterFromFile(self._handle, cfg)
+                config_loaded = True
+            except Exception:
+                pass  # Fall back to manual defaults below
+
+        if not config_loaded:
+            # Fallback: continuous (free-run) mode, sensible defaults
+            self._mvsdk.CameraSetTriggerMode(self._handle, 0)
+            self._mvsdk.CameraSetAeState(self._handle, 0)
+            self._mvsdk.CameraSetExposureTime(self._handle, 52435)
 
         resolution = self._capability.sResolutionRange
         frame_bytes = resolution.iWidthMax * resolution.iHeightMax * (1 if self._mono_camera else 3)
@@ -141,6 +159,42 @@ class ChinaVisionCamera:
             return setter(self._handle, *args)
         except self._mvsdk.CameraException as exc:
             raise ChinaVisionError(f"CameraSet{suffix} failed: {exc.message}") from exc
+
+    def set_trigger_delay(self, delay_us: int) -> None:
+        """Set hardware trigger delay in microseconds."""
+        if not self._handle:
+            raise ChinaVisionError("Camera is not open.")
+        try:
+            self._mvsdk.CameraSetTriggerDelayTime(self._handle, delay_us)
+        except self._mvsdk.CameraException as exc:
+            raise ChinaVisionError(f"Failed to set trigger delay: {exc.message}") from exc
+
+    def get_trigger_delay(self) -> int:
+        """Get hardware trigger delay in microseconds."""
+        if not self._handle:
+            raise ChinaVisionError("Camera is not open.")
+        try:
+            return self._mvsdk.CameraGetTriggerDelayTime(self._handle)
+        except self._mvsdk.CameraException as exc:
+            raise ChinaVisionError(f"Failed to get trigger delay: {exc.message}") from exc
+
+    def set_trigger_interval(self, interval_us: int) -> None:
+        """Set minimum interval between triggers in microseconds."""
+        if not self._handle:
+            raise ChinaVisionError("Camera is not open.")
+        try:
+            self._mvsdk.CameraSetTriggerInterval(self._handle, interval_us)
+        except (self._mvsdk.CameraException, AttributeError) as exc:
+            raise ChinaVisionError(f"Failed to set trigger interval: {exc}") from exc
+
+    def get_trigger_interval(self) -> int:
+        """Get minimum interval between triggers in microseconds."""
+        if not self._handle:
+            raise ChinaVisionError("Camera is not open.")
+        try:
+            return self._mvsdk.CameraGetTriggerInterval(self._handle)
+        except (self._mvsdk.CameraException, AttributeError) as exc:
+            raise ChinaVisionError(f"Failed to get trigger interval: {exc}") from exc
 
 
 def enumerate_gige_cameras() -> List[CameraDevice]:
