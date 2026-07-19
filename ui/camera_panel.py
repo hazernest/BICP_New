@@ -17,6 +17,37 @@ ROI_COLORS = [
 ROI_LABELS = ["ROI 1", "ROI 2"]
 
 
+class ReceivedImagePanel(QWidget):
+    """Small canvas that always displays the latest raw received frame."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(200, 150)
+        self._pixmap = None
+
+    def set_frame(self, frame_bgr: np.ndarray):
+        if frame_bgr is None:
+            return
+        frame = cv2.resize(frame_bgr, (200, 150), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data, 200, 150, rgb.strides[0], QImage.Format_RGB888
+        )
+        self._pixmap = QPixmap.fromImage(qimg.copy())
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        if self._pixmap is not None:
+            painter.drawPixmap(0, 0, self._pixmap)
+        else:
+            painter.fillRect(self.rect(), QColor("#121212"))
+            painter.setPen(QPen(QColor("#444444"), 1, Qt.DashLine))
+            painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+            painter.setPen(QColor("#777777"))
+            painter.drawText(self.rect(), Qt.AlignCenter, "Waiting for image")
+
+
 class CameraPanel(QWidget):
     """
     Displays a camera image (640x480).

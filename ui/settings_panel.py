@@ -1642,6 +1642,7 @@ class SIADTab(QWidget):
         self._ng_samples: list = []    # NG (defective) BGR crops for validation
         self._worker      = None       # _ContinuousTrainWorker | None
         self._auto_worker = None       # _AutoInspectWorker | None
+        self._test_run_busy = False
         self._model_dir = Path(__file__).resolve().parents[1] / "models" / "efficientad"
         self._model_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1721,11 +1722,16 @@ class SIADTab(QWidget):
         self._bank_list.images_dropped.connect(self._on_ok_bank_drop)
         rg.addWidget(self._bank_list)
         ok_btn_row = QHBoxLayout()
-        add_btn = QPushButton("Add OK Image")
-        add_btn.setMinimumHeight(28)
-        add_btn.clicked.connect(self._on_add_sample)
-        add_btn.setEnabled(self._engine is not None)
-        ok_btn_row.addWidget(add_btn)
+        self._add_ok_btn = QPushButton("Add OK Image")
+        self._add_ok_btn.setMinimumHeight(28)
+        self._add_ok_btn.setCheckable(True)
+        self._add_ok_btn.toggled.connect(self._on_add_ok_toggled)
+        self._add_ok_btn.setStyleSheet(
+            "QPushButton:checked { background: #ffffff; color: #000000; "
+            "font-weight: bold; }"
+        )
+        self._add_ok_btn.setEnabled(self._engine is not None)
+        ok_btn_row.addWidget(self._add_ok_btn)
         imp_ok_btn = QPushButton("Import OK Images")
         imp_ok_btn.setMinimumHeight(28)
         imp_ok_btn.setToolTip("Select multiple image files to add to the OK bank.")
@@ -1848,21 +1854,27 @@ class SIADTab(QWidget):
         viz_row.addWidget(viz_lbl)
         self._viz_combo = QComboBox()
         for label, key in [
-            ("Heatmap only",            "heatmap"),
+            ("Heat map all",            "heatmap_all"),
+            ("Heat map NG",             "heatmap_ng"),
             ("Heatmap + Contours",      "heatmap+contour"),
             ("Heatmap + Ellipses",      "heatmap+ellipse"),
             ("Heatmap + Bounding Box",  "heatmap+bbox"),
             ("Contours only",           "contour"),
         ]:
             self._viz_combo.addItem(label, key)
-        self._viz_combo.setCurrentIndex(0)
+        self._viz_combo.setCurrentIndex(1)
         self._viz_combo.setMinimumHeight(26)
         viz_row.addWidget(self._viz_combo, 1)
         ig.addLayout(viz_row)
-        self.run_btn = QPushButton("\ud83d\udd0d  Run EfficientAD Inspection")
+        self.run_btn = QPushButton("TEST RUN")
         self.run_btn.setObjectName("inspect_btn")
         self.run_btn.setMinimumHeight(34)
-        self.run_btn.clicked.connect(self._on_run)
+        self.run_btn.setCheckable(True)
+        self.run_btn.toggled.connect(self._on_test_run_toggled)
+        self.run_btn.setStyleSheet(
+            "QPushButton:checked { background: #ffffff; color: #000000; "
+            "font-weight: bold; }"
+        )
         self.run_btn.setEnabled(False)
         ig.addWidget(self.run_btn)
         self._auto_btn = QPushButton("\u27f3  Auto Inspect")
@@ -1988,10 +2000,50 @@ class SIADTab(QWidget):
     # ── slots ──
 
     def _on_camera_image_loaded(self, _camera_id: int):
-        """Called whenever an image is dropped / loaded on this camera's canvas."""
+        """Handle each newly received center-panel camera frame."""
+        if self._add_ok_btn.isChecked():
+            self._add_current_frame_to_ok_bank()
+        if self.run_btn.isChecked():
+            self._run_test_inspection()
+            return
+        if self._add_ok_btn.isChecked():
+            return
         self.status_label.setText(
             f"Image loaded on Camera {self.camera_id} \u2014 "
             f"click 'Add OK Image' or 'Add NG Image' to add to bank."
+        )
+
+    def _on_add_ok_toggled(self, enabled: bool):
+        if enabled:
+            self.status_label.setText(
+                f"Add OK Image active - waiting for a new Camera {self.camera_id} image..."
+            )
+        else:
+            self.status_label.setText(
+                f"Add OK Image stopped. Bank total: {len(self._samples)}."
+            )
+
+    def _add_current_frame_to_ok_bank(self):
+        """Add the current frame once in response to a new-frame signal."""
+        img = self.camera_panel.original_image
+        if img is None:
+            return
+        added = 0
+        for r in self.camera_panel.rois:
+            if r is None:
+                continue
+            crop = img[r.y():r.y() + r.height(), r.x():r.x() + r.width()]
+            if crop.size > 0:
+                self._samples.append(crop.copy())
+                self._add_thumbnail(crop)
+                added += 1
+        if added == 0:
+            self._samples.append(img.copy())
+            self._add_thumbnail(img)
+            added = 1
+        self._refresh_ui()
+        self.status_label.setText(
+            f"Captured {added} OK image(s). Bank total: {len(self._samples)}."
         )
 
     def _on_add_sample(self):
@@ -2132,6 +2184,8 @@ class SIADTab(QWidget):
     def _on_train(self):
         if self._engine is None or self._worker is not None:
             return
+        if self.run_btn.isChecked():
+            self.run_btn.setChecked(False)
         # Stop auto-inspect if it's running
         if self._auto_worker is not None:
             self._auto_worker.request_stop()
@@ -2239,6 +2293,8 @@ class SIADTab(QWidget):
             self._auto_worker.request_stop()
             # Worker will emit finished to _on_auto_inspect_finished
             return
+        if self.run_btn.isChecked():
+            self.run_btn.setChecked(False)
         if not self._samples:
             self.status_label.setText("Add OK images to the bank before auto inspect.")
             self._auto_btn.setChecked(False)
@@ -2283,13 +2339,24 @@ class SIADTab(QWidget):
     def _on_operator_mode(self):
         self.operator_mode_requested.emit()
 
-    def _on_run(self):
+    def _on_test_run_toggled(self, enabled: bool):
+        if enabled:
+            self.status_label.setText(
+                f"TEST RUN active - waiting for a new Camera {self.camera_id} image..."
+            )
+        else:
+            self.status_label.setText("TEST RUN stopped.")
+
+    def _run_test_inspection(self):
+        if self._test_run_busy:
+            return
         img = self.camera_panel.original_image
         if img is None:
             self.status_label.setText(
-                "No image loaded \u2014 drop an image onto the camera view first.")
+                "TEST RUN active - waiting for a camera image...")
             return
-        self.status_label.setText("Running EfficientAD...")
+        self._test_run_busy = True
+        self.status_label.setText("TEST RUN - running EfficientAD...")
         try:
             t0 = time.perf_counter()
             result_img, report, abs_rois = self.pipeline.inspect_siad(
@@ -2305,6 +2372,8 @@ class SIADTab(QWidget):
             self.status_label.setText(report or "EfficientAD complete.")
         except Exception as exc:
             self.status_label.setText(f"EfficientAD run error: {exc}")
+        finally:
+            self._test_run_busy = False
 
     def get_engine(self):
         return self._engine
@@ -3160,17 +3229,9 @@ class CameraTab(QWidget):
         # ── Inspection first ──
         self.inspection_tab = InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
                                             roi_tabs=[roi1, roi2])
-        sub_tabs.addTab(
-            _wrap(self.inspection_tab),
-            "Inspection",
-        )
-
-
-        # ── Remaining tabs ──
+        # Learn and AD now form one pipeline: Learn gates frames before AD.
         self.learn_tab = LearnTab(camera_panel, camera_id, self.pipeline)
         sub_tabs.addTab(_wrap(self.learn_tab), "Learn")
-        sub_tabs.addTab(_wrap(roi1), "ROI 1")
-        sub_tabs.addTab(_wrap(roi2), "ROI 2")
         sub_tabs.addTab(_wrap(self.criteria), "Criteria")
         self.siad_tab = SIADTab(camera_panel, camera_id, self.pipeline)
         sub_tabs.addTab(_wrap(self.siad_tab), "AD")
@@ -3181,7 +3242,8 @@ class CameraTab(QWidget):
         layout.addWidget(sub_tabs)
 
     def _on_learn_mode_changed(self, mode: str):
-        self._learn_live_enabled = mode == "learn"
+        # Learn saves a fixed template; incoming frames must not replace it.
+        self._learn_live_enabled = False
 
     def _on_inspect_mode_changed(self, mode: str):
         self._inspect_live_enabled = mode == "inspect"
@@ -3189,8 +3251,6 @@ class CameraTab(QWidget):
     def process_live_frame(self):
         if self._inspect_live_enabled:
             self.inspection_tab._run_inspect(silent=True)
-        elif self._learn_live_enabled:
-            self.learn_tab.on_learn(silent=True)
 
     def get_siad_engine(self):
         return self.siad_tab.get_engine()
@@ -4455,7 +4515,6 @@ class SettingsPanel(QWidget):
         )
 
         self._tabs = QTabWidget()
-        self._tabs.addTab(_scroll(self.dual_tab), "Inspection")
         self._tabs.addTab(self.cam1_tab, "Camera 1")
         self._tabs.addTab(self.cam2_tab, "Camera 2")
         self._tabs.addTab(_RecipePlaceholder(), "Recipe")
@@ -4501,24 +4560,21 @@ class SettingsPanel(QWidget):
         self._update_trigger_preview_mode()
 
     def _update_trigger_preview_mode(self):
-        enabled = (
-            self._tabs.currentIndex() == 0
-            and self.dual_tab.is_auto_enabled()
-        )
-        self._camera1_panel.set_trigger_preview_mode(enabled)
-        self._camera2_panel.set_trigger_preview_mode(enabled)
+        self._camera1_panel.set_trigger_preview_mode(False)
+        self._camera2_panel.set_trigger_preview_mode(False)
 
     def _on_frame_loaded(self, camera_id: int):
-        # Keep Trigger-tab light readouts live for both cameras on every frame.
-        on_global_tab = self._tabs.currentIndex() == 0
-        self.dual_tab.process_live_frame(camera_id, allow_auto=on_global_tab)
-
-        if self._dual_live_enabled and on_global_tab:
-            return
         if camera_id == 1:
             self.cam1_tab.process_live_frame()
         elif camera_id == 2:
             self.cam2_tab.process_live_frame()
+
+    def filter_received_frame(self, camera_id: int, frame):
+        """Gate and centre a raw frame using the template saved by Learn."""
+        camera_tab = self.cam1_tab if camera_id == 1 else self.cam2_tab
+        accepted, aligned, message = camera_tab.pipeline.validate_and_align_object(frame)
+        camera_tab.learn_tab.status_label.setText(message)
+        return accepted, aligned
 
     def shutdown(self):
         """Release background resources on app close."""

@@ -173,6 +173,7 @@ class VisionPipeline:
         self._roi_relative: list = [None, None]
         # Template captured during Learn for rotation-aware matching
         self._template_gray: Optional[np.ndarray] = None
+        self._learned_contour: Optional[np.ndarray] = None
         self._template_pad: int = 0
         # Offset (in px) from template top-left to the terminal centre captured at Learn.
         # Accounts for edge-clamping that makes the centre != (tt_w/2, tt_h/2).
@@ -248,6 +249,7 @@ class VisionPipeline:
         self._last_dy = 0.0
         self._last_angle = 0.0
         self._template_gray = None
+        self._learned_contour = None
         self._template_pad = 0
         self._template_center_offset = (0.0, 0.0)
         self._template_bbox_size = (0, 0)
@@ -390,6 +392,7 @@ class VisionPipeline:
         )
         if contour is not None:
             self._terminal_bbox = bbox
+            self._learned_contour = contour.copy()
             # ── Capture template for rotation-aware matching ──
             x, y, w, h = bbox
             _pad = max(20, min(w, h) // 4)
@@ -430,6 +433,68 @@ class VisionPipeline:
                  (14, 30), (0, 80, 220), scale=0.46, thickness=2)
 
         return overlay
+
+    def validate_and_align_object(
+        self,
+        img: np.ndarray,
+        template_threshold: float = 0.35,
+        shape_threshold: float = 0.35,
+    ) -> Tuple[bool, Optional[np.ndarray], str]:
+        """Accept only the learned object, then translate it to the learned centre."""
+        if img is None or img.size == 0:
+            return False, None, "No image received"
+        if self._template_gray is None or self._learned_contour is None:
+            return True, img.copy(), "No template learned"
+
+        p = self._params
+        contour, bbox = detect_terminal(
+            img,
+            threshold_block_size=p["threshold_block_size"],
+            threshold_c=p["threshold_c"],
+            min_area_pct=p["min_area_pct"],
+            morph_kernel=p["morph_kernel"],
+            blur_kernel=p["blur_kernel"],
+        )
+        if contour is None or bbox is None:
+            return False, None, "Rejected: object contour not found"
+
+        shape_distance = float(
+            cv2.matchShapes(self._learned_contour, contour, cv2.CONTOURS_MATCH_I1, 0.0)
+        )
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        top_left, _angle, confidence = match_template_rotated(
+            gray, self._template_gray
+        )
+        accepted = (
+            top_left is not None
+            and confidence >= template_threshold
+            and shape_distance <= shape_threshold
+        )
+        if not accepted:
+            return (
+                False,
+                None,
+                f"Rejected: template {confidence:.2f}, shape {shape_distance:.3f}",
+            )
+
+        x, y, w, h = bbox
+        current_cx = x + w / 2.0
+        current_cy = y + h / 2.0
+        target_cx = self._ref_cx if self._ref_cx is not None else img.shape[1] / 2.0
+        target_cy = self._ref_cy if self._ref_cy is not None else img.shape[0] / 2.0
+        matrix = np.float32([
+            [1.0, 0.0, target_cx - current_cx],
+            [0.0, 1.0, target_cy - current_cy],
+        ])
+        aligned = cv2.warpAffine(
+            img, matrix, (img.shape[1], img.shape[0]),
+            flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+        )
+        return (
+            True,
+            aligned,
+            f"Accepted: template {confidence:.2f}, shape {shape_distance:.3f}",
+        )
 
     # ──────────────────────────────────────────────────────────────────
     # Inspect mode — Classical
@@ -662,8 +727,9 @@ class VisionPipeline:
         engine    : EfficientADEngine instance owned by SIADTab.
                     When None or not yet trained a placeholder overlay is shown.
         threshold : normalised anomaly score cutoff [0, 1].
-        viz_style : how to render anomaly regions — 'heatmap', 'heatmap+contour',
-                    'heatmap+ellipse', 'heatmap+bbox', or 'contour'.
+        viz_style : how to render anomaly regions — 'heatmap_all', 'heatmap_ng',
+                'heatmap+contour', 'heatmap+ellipse', 'heatmap+bbox',
+                or 'contour'.
         """
         if img is None or img.size == 0:
             return None, "No image loaded.", [None, None]
@@ -726,17 +792,25 @@ class VisionPipeline:
                 verdicts.append(None)
                 continue
 
-            # ── heatmap overlay ────────────────────────────────────
-            heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
-            heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
-            roi_area = overlay[y1:y2, x1:x2]
-            if viz_style != "contour":
-                cv2.addWeighted(heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area)
+            # Heat map all displays the map for both PASS and FAIL. Every
+            # other anomaly visualization remains restricted to failed images.
+            show_heatmap = viz_style == "heatmap_all" or (
+                is_fail and viz_style != "contour"
+            )
+            if show_heatmap:
+                heatmap = cv2.applyColorMap(amap, cv2.COLORMAP_JET)
+                heatmap = cv2.resize(heatmap, (x2 - x1, y2 - y1))
+                roi_area = overlay[y1:y2, x1:x2]
+                cv2.addWeighted(
+                    heatmap, 0.40, roi_area, 0.60, 0, dst=roi_area
+                )
 
-            # ── anomaly region markers ──────────────────────────────
-            mark_color = _COL_FAIL if is_fail else (180, 255, 180)
-            draw_anomaly_regions(overlay[y1:y2, x1:x2], amap, viz_style,
-                                  color=mark_color)
+            if is_fail:
+                if viz_style not in ("heatmap_all", "heatmap_ng"):
+                    draw_anomaly_regions(
+                        overlay[y1:y2, x1:x2], amap, viz_style,
+                        color=_COL_FAIL,
+                    )
 
             border = _COL_FAIL if is_fail else _COL_PASS
             cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)

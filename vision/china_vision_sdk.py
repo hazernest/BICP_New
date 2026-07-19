@@ -100,7 +100,7 @@ class ChinaVisionCamera:
             # Fallback: continuous (free-run) mode, sensible defaults
             self._mvsdk.CameraSetTriggerMode(self._handle, 0)
             self._mvsdk.CameraSetAeState(self._handle, 0)
-            self._mvsdk.CameraSetExposureTime(self._handle, 52435)
+            self._mvsdk.CameraSetExposureTime(self._handle, 200)
 
         resolution = self._capability.sResolutionRange
         frame_bytes = resolution.iWidthMax * resolution.iHeightMax * (1 if self._mono_camera else 3)
@@ -165,7 +165,7 @@ class ChinaVisionCamera:
         if not self._handle:
             raise ChinaVisionError("Camera is not open.")
         try:
-            self._mvsdk.CameraSetTriggerDelayTime(self._handle, delay_us)
+            self._mvsdk.CameraSetExtTrigDelayTime(self._handle, delay_us)
         except self._mvsdk.CameraException as exc:
             raise ChinaVisionError(f"Failed to set trigger delay: {exc.message}") from exc
 
@@ -174,7 +174,7 @@ class ChinaVisionCamera:
         if not self._handle:
             raise ChinaVisionError("Camera is not open.")
         try:
-            return self._mvsdk.CameraGetTriggerDelayTime(self._handle)
+            return self._mvsdk.CameraGetExtTrigDelayTime(self._handle)
         except self._mvsdk.CameraException as exc:
             raise ChinaVisionError(f"Failed to get trigger delay: {exc.message}") from exc
 
@@ -183,18 +183,18 @@ class ChinaVisionCamera:
         if not self._handle:
             raise ChinaVisionError("Camera is not open.")
         try:
-            self._mvsdk.CameraSetTriggerInterval(self._handle, interval_us)
-        except (self._mvsdk.CameraException, AttributeError) as exc:
-            raise ChinaVisionError(f"Failed to set trigger interval: {exc}") from exc
+            self._mvsdk.CameraSetExtTrigIntervalTime(self._handle, interval_us)
+        except self._mvsdk.CameraException as exc:
+            raise ChinaVisionError(f"Failed to set trigger interval: {exc.message}") from exc
 
     def get_trigger_interval(self) -> int:
         """Get minimum interval between triggers in microseconds."""
         if not self._handle:
             raise ChinaVisionError("Camera is not open.")
         try:
-            return self._mvsdk.CameraGetTriggerInterval(self._handle)
-        except (self._mvsdk.CameraException, AttributeError) as exc:
-            raise ChinaVisionError(f"Failed to get trigger interval: {exc}") from exc
+            return self._mvsdk.CameraGetExtTrigIntervalTime(self._handle)
+        except self._mvsdk.CameraException as exc:
+            raise ChinaVisionError(f"Failed to get trigger interval: {exc.message}") from exc
 
 
 def enumerate_gige_cameras() -> List[CameraDevice]:
