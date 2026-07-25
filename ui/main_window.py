@@ -1,3 +1,9 @@
+import sys
+import os
+
+# Ensure project root is on the path when run directly
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import cv2
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +54,153 @@ class _FrameGrabWorker(QThread):
                 self.frame_ready.emit(frame)
 
 
+class SimplifiedExposureGainPanel(QGroupBox):
+    """Simplified exposure & gain controls for both cameras in one panel."""
+    
+    settings_changed = pyqtSignal(int, float, int)  # camera_id, exposure_us, gain
+    
+    def __init__(self, parent=None):
+        super().__init__("Exposure & Gain", parent)
+        self.setStyleSheet("color: #cccccc;")
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        
+        # Camera 1 Exposure
+        cam1_exp_label = QLabel("Camera 1 - Exposure")
+        cam1_exp_label.setStyleSheet("color: #aaaaaa; font-size: 10px; font-weight: bold;")
+        layout.addWidget(cam1_exp_label)
+        
+        cam1_exp_row = QHBoxLayout()
+        self.cam1_exposure_slider = QSlider(Qt.Horizontal)
+        self.cam1_exposure_slider.setRange(1, 300)
+        self.cam1_exposure_slider.setValue(5)
+        self.cam1_exposure_spin = QSpinBox()
+        self.cam1_exposure_spin.setRange(1, 300)
+        self.cam1_exposure_spin.setValue(5)
+        self.cam1_exposure_spin.setSuffix(" us")
+        self.cam1_exposure_spin.setMaximumWidth(80)
+        cam1_exp_row.addWidget(self.cam1_exposure_slider)
+        cam1_exp_row.addWidget(self.cam1_exposure_spin)
+        layout.addLayout(cam1_exp_row)
+        
+        # Camera 1 Gain
+        cam1_gain_label = QLabel("Camera 1 - Gain")
+        cam1_gain_label.setStyleSheet("color: #aaaaaa; font-size: 10px; font-weight: bold;")
+        layout.addWidget(cam1_gain_label)
+        
+        cam1_gain_row = QHBoxLayout()
+        self.cam1_gain_slider = QSlider(Qt.Horizontal)
+        self.cam1_gain_slider.setRange(1, 256)
+        self.cam1_gain_slider.setValue(64)
+        self.cam1_gain_spin = QSpinBox()
+        self.cam1_gain_spin.setRange(1, 256)
+        self.cam1_gain_spin.setValue(64)
+        self.cam1_gain_spin.setMaximumWidth(80)
+        cam1_gain_row.addWidget(self.cam1_gain_slider)
+        cam1_gain_row.addWidget(self.cam1_gain_spin)
+        layout.addLayout(cam1_gain_row)
+        
+        layout.addSpacing(8)
+        
+        # Camera 2 Exposure
+        cam2_exp_label = QLabel("Camera 2 - Exposure")
+        cam2_exp_label.setStyleSheet("color: #aaaaaa; font-size: 10px; font-weight: bold;")
+        layout.addWidget(cam2_exp_label)
+        
+        cam2_exp_row = QHBoxLayout()
+        self.cam2_exposure_slider = QSlider(Qt.Horizontal)
+        self.cam2_exposure_slider.setRange(1, 300)
+        self.cam2_exposure_slider.setValue(5)
+        self.cam2_exposure_spin = QSpinBox()
+        self.cam2_exposure_spin.setRange(1, 300)
+        self.cam2_exposure_spin.setValue(5)
+        self.cam2_exposure_spin.setSuffix(" us")
+        self.cam2_exposure_spin.setMaximumWidth(80)
+        cam2_exp_row.addWidget(self.cam2_exposure_slider)
+        cam2_exp_row.addWidget(self.cam2_exposure_spin)
+        layout.addLayout(cam2_exp_row)
+        
+        # Camera 2 Gain
+        cam2_gain_label = QLabel("Camera 2 - Gain")
+        cam2_gain_label.setStyleSheet("color: #aaaaaa; font-size: 10px; font-weight: bold;")
+        layout.addWidget(cam2_gain_label)
+        
+        cam2_gain_row = QHBoxLayout()
+        self.cam2_gain_slider = QSlider(Qt.Horizontal)
+        self.cam2_gain_slider.setRange(1, 256)
+        self.cam2_gain_slider.setValue(64)
+        self.cam2_gain_spin = QSpinBox()
+        self.cam2_gain_spin.setRange(1, 256)
+        self.cam2_gain_spin.setValue(64)
+        self.cam2_gain_spin.setMaximumWidth(80)
+        cam2_gain_row.addWidget(self.cam2_gain_slider)
+        cam2_gain_row.addWidget(self.cam2_gain_spin)
+        layout.addLayout(cam2_gain_row)
+        
+        # Connect signals
+        self.cam1_exposure_slider.valueChanged.connect(self.cam1_exposure_spin.setValue)
+        self.cam1_exposure_spin.valueChanged.connect(self.cam1_exposure_slider.setValue)
+        self.cam1_gain_slider.valueChanged.connect(self.cam1_gain_spin.setValue)
+        self.cam1_gain_spin.valueChanged.connect(self.cam1_gain_slider.setValue)
+        
+        self.cam2_exposure_slider.valueChanged.connect(self.cam2_exposure_spin.setValue)
+        self.cam2_exposure_spin.valueChanged.connect(self.cam2_exposure_slider.setValue)
+        self.cam2_gain_slider.valueChanged.connect(self.cam2_gain_spin.setValue)
+        self.cam2_gain_spin.valueChanged.connect(self.cam2_gain_slider.setValue)
+        
+        # Emit signal on value changes
+        self.cam1_exposure_spin.valueChanged.connect(self._on_cam1_changed)
+        self.cam1_gain_spin.valueChanged.connect(self._on_cam1_changed)
+        self.cam2_exposure_spin.valueChanged.connect(self._on_cam2_changed)
+        self.cam2_gain_spin.valueChanged.connect(self._on_cam2_changed)
+    
+    def _on_cam1_changed(self):
+        self.settings_changed.emit(1, float(self.cam1_exposure_spin.value()), int(self.cam1_gain_spin.value()))
+    
+    def _on_cam2_changed(self):
+        self.settings_changed.emit(2, float(self.cam2_exposure_spin.value()), int(self.cam2_gain_spin.value()))
+    
+    def set_values(self, camera_id: int, exposure_us: float, gain: int):
+        if camera_id == 1:
+            self.cam1_exposure_spin.blockSignals(True)
+            self.cam1_exposure_slider.blockSignals(True)
+            self.cam1_gain_spin.blockSignals(True)
+            self.cam1_gain_slider.blockSignals(True)
+            
+            exp_val = max(1, min(300, int(round(exposure_us))))
+            gain_val = max(1, min(256, int(gain)))
+            
+            self.cam1_exposure_spin.setValue(exp_val)
+            self.cam1_exposure_slider.setValue(exp_val)
+            self.cam1_gain_spin.setValue(gain_val)
+            self.cam1_gain_slider.setValue(gain_val)
+            
+            self.cam1_exposure_spin.blockSignals(False)
+            self.cam1_exposure_slider.blockSignals(False)
+            self.cam1_gain_spin.blockSignals(False)
+            self.cam1_gain_slider.blockSignals(False)
+        elif camera_id == 2:
+            self.cam2_exposure_spin.blockSignals(True)
+            self.cam2_exposure_slider.blockSignals(True)
+            self.cam2_gain_spin.blockSignals(True)
+            self.cam2_gain_slider.blockSignals(True)
+            
+            exp_val = max(1, min(300, int(round(exposure_us))))
+            gain_val = max(1, min(256, int(gain)))
+            
+            self.cam2_exposure_spin.setValue(exp_val)
+            self.cam2_exposure_slider.setValue(exp_val)
+            self.cam2_gain_spin.setValue(gain_val)
+            self.cam2_gain_slider.setValue(gain_val)
+            
+            self.cam2_exposure_spin.blockSignals(False)
+            self.cam2_exposure_slider.blockSignals(False)
+            self.cam2_gain_spin.blockSignals(False)
+            self.cam2_gain_slider.blockSignals(False)
+
+
 class CameraHardwarePanel(QGroupBox):
     hardware_toggled = pyqtSignal(int, bool)
     selection_changed = pyqtSignal(int)
@@ -64,7 +217,7 @@ class CameraHardwarePanel(QGroupBox):
         layout.setSpacing(8)
 
         self.hardware_toggle = QCheckBox("Hardware")
-        self.hardware_toggle.setToolTip("Use the ChinaVision MV-34GC-GE hardware camera for this panel.")
+
         layout.addWidget(self.hardware_toggle)
 
         # Trigger settings
@@ -80,7 +233,7 @@ class CameraHardwarePanel(QGroupBox):
         self.trigger_delay_spin = QSpinBox()
         self.trigger_delay_spin.setRange(0, 1000000)
         self.trigger_delay_spin.setValue(0)
-        self.trigger_delay_spin.setToolTip("Trigger delay in microseconds (0 = immediate)")
+
         trigger_delay_row.addWidget(trigger_delay_label)
         trigger_delay_row.addWidget(self.trigger_delay_spin)
         layout.addLayout(trigger_delay_row)
@@ -93,7 +246,7 @@ class CameraHardwarePanel(QGroupBox):
         self.trigger_interval_spin = QSpinBox()
         self.trigger_interval_spin.setRange(0, 10000000)
         self.trigger_interval_spin.setValue(0)
-        self.trigger_interval_spin.setToolTip("Minimum interval between triggers in microseconds (0 = no minimum)")
+
         trigger_interval_row.addWidget(trigger_interval_label)
         trigger_interval_row.addWidget(self.trigger_interval_spin)
         layout.addLayout(trigger_interval_row)
@@ -354,7 +507,7 @@ class MainWindow(QMainWindow):
         # Exit button - top-left of this panel, above camera hardware
         _exit_btn = QPushButton(".")
         _exit_btn.setFixedSize(24, 24)
-        _exit_btn.setToolTip("Close the application")
+
         _exit_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #888888;"
             " border: none; font-size: 16px; font-weight: bold; }"
@@ -373,6 +526,11 @@ class MainWindow(QMainWindow):
         cs_layout.addWidget(self.hardware_panel1)
         cs_layout.addWidget(self.hardware_panel2)
 
+        # Simplified exposure/gain control for both cameras
+        self.simplified_exposure_gain = SimplifiedExposureGainPanel()
+        cs_layout.addWidget(self.simplified_exposure_gain)
+
+        # Keep the tabs available but hidden (for potential future use or settings detail)
         self.cam_settings_tabs = QTabWidget()
         self.cam_settings_tabs.setDocumentMode(True)
         self.cam_settings_tabs.setTabPosition(QTabWidget.North)
@@ -380,8 +538,13 @@ class MainWindow(QMainWindow):
         self.cam_settings_tab2 = CameraSettingsTab(2)
         self.cam_settings_tabs.addTab(self.cam_settings_tab1, "Cam Settings 1")
         self.cam_settings_tabs.addTab(self.cam_settings_tab2, "Cam Settings 2")
-        cs_layout.addWidget(self.cam_settings_tabs)
+        # Don't add tabs to left panel - use simplified panel instead
+        self.cam_settings_tabs.hide()
+        
         cs_layout.addStretch()
+        
+        # Connect simplified panel to settings tabs for unified control
+        self.simplified_exposure_gain.settings_changed.connect(self._on_exposure_gain_changed)
 
         # ── Centre: two camera panels stacked vertically, always centred ──
         centre_widget = QWidget()
@@ -461,7 +624,10 @@ class MainWindow(QMainWindow):
         centre_outer.addWidget(scroll)
 
         # ── Right: vision settings panel ──
-        self.settings = SettingsPanel(self.camera1, self.camera2)
+        self.settings = SettingsPanel(
+            self.camera1, self.camera2,
+            camera_settings=self._get_recipe_camera_settings,
+        )
 
         splitter.addWidget(cam_settings_widget)
         splitter.addWidget(centre_widget)
@@ -472,6 +638,35 @@ class MainWindow(QMainWindow):
         splitter.setCollapsible(2, False)
 
         root.addWidget(splitter)
+
+    def _get_recipe_camera_settings(self, values=None, apply=False):
+        if apply:
+            for camera_id, state in values.items():
+                camera_id = int(camera_id)
+                panel = self._hardware_panels[camera_id]
+                panel.trigger_delay_spin.setValue(int(state.get("trigger_delay", 0)))
+                panel.trigger_interval_spin.setValue(int(state.get("trigger_interval", 0)))
+                self.simplified_exposure_gain.set_values(
+                    camera_id, state.get("exposure_us", 5), state.get("gain", 64)
+                )
+                ip = state.get("camera_ip")
+                if ip:
+                    index = panel.device_combo.findData(ip)
+                    if index >= 0:
+                        panel.device_combo.setCurrentIndex(index)
+            return
+        return {
+            str(camera_id): {
+                "camera_ip": panel.selected_camera_ip(),
+                "exposure_us": self.simplified_exposure_gain.cam1_exposure_spin.value()
+                    if camera_id == 1 else self.simplified_exposure_gain.cam2_exposure_spin.value(),
+                "gain": self.simplified_exposure_gain.cam1_gain_spin.value()
+                    if camera_id == 1 else self.simplified_exposure_gain.cam2_gain_spin.value(),
+                "trigger_delay": panel.trigger_delay_spin.value(),
+                "trigger_interval": panel.trigger_interval_spin.value(),
+            }
+            for camera_id, panel in self._hardware_panels.items()
+        }
 
         for panel in self._hardware_panels.values():
             panel.hardware_toggled.connect(self._on_hardware_toggled)
@@ -549,6 +744,13 @@ class MainWindow(QMainWindow):
             self._active_hardware.set_setting("AnalogGain", gain)
         except ChinaVisionError as exc:
             self._hardware_panels[camera_id].set_status(str(exc))
+
+    def _on_exposure_gain_changed(self, camera_id: int, exposure_us: float, gain: int):
+        """Handle exposure/gain changes from simplified panel."""
+        self._on_basic_settings_changed(camera_id, exposure_us, gain)
+        # Also update the corresponding settings tab if it's the active camera
+        if camera_id in self._cam_settings_tabs:
+            self._cam_settings_tabs[camera_id].set_values(exposure_us, gain)
 
     def _activate_hardware_camera(self, camera_id: int):
         self._stop_active_camera()
@@ -787,3 +989,5 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._cam_settings_tabs[camera_id].set_values(exposure_us, gain)
+        # Also update simplified panel
+        self.simplified_exposure_gain.set_values(camera_id, exposure_us, gain)

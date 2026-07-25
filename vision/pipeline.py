@@ -768,7 +768,7 @@ class VisionPipeline:
                 tint = np.zeros_like(roi_area)
                 tint[:] = (0, 100, 180)
                 cv2.addWeighted(tint, 0.25, roi_area, 0.75, 0, dst=roi_area)
-                _put(overlay, "EfficientAD",
+                _put(overlay, "Vision",
                      (x1 + 4, y1 + 16), (0, 200, 255), scale=0.42)
                 hint = "Not trained — add images & train"
                 if using_full_frame:
@@ -815,7 +815,7 @@ class VisionPipeline:
             border = _COL_FAIL if is_fail else _COL_PASS
             cv2.rectangle(overlay, (x1, y1), (x2, y2), border, 2)
             verdict_str = "FAIL" if is_fail else "PASS"
-            _put(overlay, f"EfficientAD  {verdict_str}",
+            _put(overlay, f"Vision  {verdict_str}",
                  (x1 + 4, y1 + 16), border, scale=0.40)
             _put(overlay, f"quality {score * 100:.1f}%  thr {threshold * 100:.0f}%",
                  (x1 + 4, y1 + 30), (200, 200, 200), scale=0.36)
@@ -824,13 +824,13 @@ class VisionPipeline:
         # ── overall status ─────────────────────────────────────────
         active = [v for v in verdicts if v is not None]
         if not is_trained:
-            status = "EfficientAD: model not trained — add good images and train."
+            status = "Vision: model not trained — add good images and train."
         elif not active:
-            status = "EfficientAD: no valid ROI prediction (check ROI bounds/image)."
+            status = "Vision: no valid ROI prediction (check ROI bounds/image)."
         elif any(active):
-            status = "EfficientAD: FAIL — anomaly detected."
+            status = "Vision: FAIL — anomaly detected."
         else:
-            status = "EfficientAD: PASS — no anomaly detected."
+            status = "Vision: PASS — no anomaly detected."
 
         return overlay, status, abs_rois
 

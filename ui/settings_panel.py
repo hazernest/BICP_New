@@ -1,4 +1,12 @@
+import sys
+import os
+
+# Ensure project root is on the path when run directly
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 import time
+import json
+import shutil
 from datetime import datetime
 from pathlib import Path
 import cv2
@@ -45,6 +53,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QGroupBox, QScrollArea, QSlider, QCheckBox, QFrame,
     QListWidget, QListWidgetItem, QInputDialog, QMessageBox, QSizePolicy,
     QRadioButton, QButtonGroup, QProgressBar, QFileDialog, QComboBox,
+    QMenu, QAction,
 )
 from PyQt5.QtCore import Qt, QRect, pyqtSignal, QPoint, QThread, QSize, QEvent, QTimer
 from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QPen, QColor, QIcon
@@ -229,6 +238,7 @@ class LearnTab(QWidget):
     """
     Fine-tuning sliders for the Learn (terminal detection + segmentation)
     pipeline, plus a Learn button and a Reset button.
+    Supports 2 templates: "Crimped" and "Uncrimped" with sequence validation.
     """
 
     mode_changed = pyqtSignal(str)
@@ -238,22 +248,46 @@ class LearnTab(QWidget):
         self.camera_panel = camera_panel
         self.camera_id = camera_id
         self.pipeline = pipeline
+        
+        # Template storage: one for Crimped, one for Uncrimped
+        self._template_crimped = None
+        self._template_uncrimped = None
+        self._last_learned_type = None  # "Crimped" or "Uncrimped"
+        self._sequence_history = []  # Track sequence for validation
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
 
+        # ── Sequence Check ──
+        seq_check_layout = QHBoxLayout()
+        self.seq_check_box = QCheckBox("Sequence Check (Detect Miscrimped)")
+        self.seq_check_box.setStyleSheet("color: #cccccc; font-weight: bold;")
+        self.seq_status_label = QLabel("(disabled)")
+        self.seq_status_label.setStyleSheet("color: #888888; font-size: 10px;")
+        seq_check_layout.addWidget(self.seq_check_box)
+        seq_check_layout.addWidget(self.seq_status_label)
+        seq_check_layout.addStretch()
+        layout.addLayout(seq_check_layout)
+
         # ── Action buttons ──
         btn_row = QHBoxLayout()
-        self.learn_btn = QPushButton("Learn")
-        self.learn_btn.setObjectName("learn_btn")
-        self.learn_btn.setMinimumHeight(34)
+        self.learn_crimped_btn = QPushButton("Learn Crimped")
+        self.learn_crimped_btn.setObjectName("learn_crimped_btn")
+        self.learn_crimped_btn.setMinimumHeight(34)
+        self.learn_crimped_btn.setStyleSheet("background-color: #2a2a2a;")
 
-        self.reset_btn = QPushButton("Reset")
+        self.learn_uncrimped_btn = QPushButton("Learn Uncrimped")
+        self.learn_uncrimped_btn.setObjectName("learn_uncrimped_btn")
+        self.learn_uncrimped_btn.setMinimumHeight(34)
+        self.learn_uncrimped_btn.setStyleSheet("background-color: #2a2a2a;")
+
+        self.reset_btn = QPushButton("Reset All Templates")
         self.reset_btn.setObjectName("reset_btn")
         self.reset_btn.setMinimumHeight(34)
 
-        btn_row.addWidget(self.learn_btn)
+        btn_row.addWidget(self.learn_crimped_btn)
+        btn_row.addWidget(self.learn_uncrimped_btn)
         btn_row.addWidget(self.reset_btn)
         layout.addLayout(btn_row)
 
@@ -292,7 +326,7 @@ class LearnTab(QWidget):
         layout.addWidget(blur_group)
 
         # ── Status ──
-        self.status_label = QLabel("Adjust sliders then click Learn.")
+        self.status_label = QLabel("Adjust sliders then click Learn Crimped or Learn Uncrimped.")
         self.status_label.setObjectName("status_label")
         self.status_label.setWordWrap(True)
         self.status_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -308,28 +342,56 @@ class LearnTab(QWidget):
         self.transform_label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         layout.addWidget(self.transform_label)
 
-        # ── Template Preview ──
-        tmpl_group = QGroupBox("Template Preview")
+        # ── Template Preview (2 templates: Crimped & Uncrimped) ──
+        tmpl_group = QGroupBox("Learned Templates")
         tl = QVBoxLayout(tmpl_group)
         tl.setContentsMargins(8, 8, 8, 8)
-        tl.setSpacing(4)
+        tl.setSpacing(8)
 
-        self._tmpl_preview = QLabel("No template - run Learn first")
-        self._tmpl_preview.setFixedSize(192, 108)
-        self._tmpl_preview.setAlignment(Qt.AlignCenter)
-        self._tmpl_preview.setWordWrap(True)
-        self._tmpl_preview.setStyleSheet(
+        # Crimped template
+        crimped_layout = QVBoxLayout()
+        crimped_label = QLabel("Crimped")
+        crimped_label.setStyleSheet("color: #cccccc; font-weight: bold; font-size: 11px;")
+        crimped_layout.addWidget(crimped_label, alignment=Qt.AlignCenter)
+        self._tmpl_preview_crimped = QLabel("Not learned")
+        self._tmpl_preview_crimped.setFixedSize(160, 90)
+        self._tmpl_preview_crimped.setAlignment(Qt.AlignCenter)
+        self._tmpl_preview_crimped.setWordWrap(True)
+        self._tmpl_preview_crimped.setStyleSheet(
             "background-color: #111111; border: 1px dashed #444444;"
-            "border-radius: 0px; color: #555555; font-size: 10px;"
+            "border-radius: 0px; color: #555555; font-size: 9px;"
         )
-        tl.addWidget(self._tmpl_preview, alignment=Qt.AlignCenter)
+        crimped_layout.addWidget(self._tmpl_preview_crimped, alignment=Qt.AlignCenter)
+        
+        # Uncrimped template
+        uncrimped_layout = QVBoxLayout()
+        uncrimped_label = QLabel("Uncrimped")
+        uncrimped_label.setStyleSheet("color: #cccccc; font-weight: bold; font-size: 11px;")
+        uncrimped_layout.addWidget(uncrimped_label, alignment=Qt.AlignCenter)
+        self._tmpl_preview_uncrimped = QLabel("Not learned")
+        self._tmpl_preview_uncrimped.setFixedSize(160, 90)
+        self._tmpl_preview_uncrimped.setAlignment(Qt.AlignCenter)
+        self._tmpl_preview_uncrimped.setWordWrap(True)
+        self._tmpl_preview_uncrimped.setStyleSheet(
+            "background-color: #111111; border: 1px dashed #444444;"
+            "border-radius: 0px; color: #555555; font-size: 9px;"
+        )
+        uncrimped_layout.addWidget(self._tmpl_preview_uncrimped, alignment=Qt.AlignCenter)
+        
+        # Horizontal layout for both templates
+        templates_row = QHBoxLayout()
+        templates_row.addLayout(crimped_layout)
+        templates_row.addLayout(uncrimped_layout)
+        tl.addLayout(templates_row)
         layout.addWidget(tmpl_group)
 
         layout.addStretch()
 
         # Connect buttons
-        self.learn_btn.clicked.connect(self.on_learn)
+        self.learn_crimped_btn.clicked.connect(lambda: self.on_learn_template("Crimped"))
+        self.learn_uncrimped_btn.clicked.connect(lambda: self.on_learn_template("Uncrimped"))
         self.reset_btn.clicked.connect(self.on_reset)
+        self.seq_check_box.stateChanged.connect(self._on_seq_check_toggled)
 
         # Live-preview on slider change
         for sl in (
@@ -349,12 +411,54 @@ class LearnTab(QWidget):
             "blur_kernel":          self.sl_blur.value(),
         }
 
+    def recipe_state(self, folder: Path) -> dict:
+        templates = {}
+        for name, template in (("crimped", self._template_crimped), ("uncrimped", self._template_uncrimped)):
+            if template is not None:
+                filename = f"{name}_template.npy"
+                np.save(folder / filename, template)
+                templates[name] = filename
+        return {"params": self.get_params(), "sequence_check": self.seq_check_box.isChecked(),
+                "last_learned_type": self._last_learned_type,
+                "sequence_history": list(self._sequence_history), "templates": templates}
+
+    def load_recipe_state(self, state: dict, folder: Path) -> None:
+        params = state.get("params", {})
+        sliders = {"threshold_block_size": self.sl_block, "threshold_c": self.sl_c,
+                   "min_area_pct": self.sl_min_area, "morph_kernel": self.sl_morph,
+                   "blur_kernel": self.sl_blur}
+        for key, slider in sliders.items():
+            if key in params:
+                value = int(round(params[key] / 0.1)) if key == "min_area_pct" else int(params[key])
+                slider._slider.setValue(value)
+        self.seq_check_box.setChecked(bool(state.get("sequence_check", False)))
+        self._sequence_history = list(state.get("sequence_history", []))
+        self._last_learned_type = state.get("last_learned_type")
+        for name, attr, preview in (("crimped", "_template_crimped", self._tmpl_preview_crimped),
+                                    ("uncrimped", "_template_uncrimped", self._tmpl_preview_uncrimped)):
+            filename = state.get("templates", {}).get(name)
+            template = np.load(folder / filename) if filename and (folder / filename).exists() else None
+            setattr(self, attr, template)
+            self._update_single_preview(template, preview, name.title())
+
     def _on_param_changed(self, _val: int):
         """Re-run learn live whenever a slider changes (if image is loaded)."""
-        if self.camera_panel.original_image is not None:
-            self.on_learn(silent=True)
+        if self.camera_panel.original_image is not None and self._last_learned_type:
+            self.on_learn_template(self._last_learned_type, silent=True)
 
-    def on_learn(self, silent: bool = False):
+    def _on_seq_check_toggled(self, state: int):
+        """Handle sequence check toggle."""
+        if state == Qt.Checked:
+            self._sequence_history = []
+            self.seq_status_label.setText("(enabled - tracking sequence)")
+            self.seq_status_label.setStyleSheet("color: #88dd88; font-size: 10px;")
+        else:
+            self._sequence_history = []
+            self.seq_status_label.setText("(disabled)")
+            self.seq_status_label.setStyleSheet("color: #888888; font-size: 10px;")
+
+    def on_learn_template(self, template_type: str, silent: bool = False):
+        """Learn a template: 'Crimped' or 'Uncrimped'."""
         img = self.camera_panel.original_image
         if img is None:
             if not silent:
@@ -363,13 +467,28 @@ class LearnTab(QWidget):
                 )
             return
         if not silent:
-            self.status_label.setText("Running Learn...")
+            self.status_label.setText(f"Running Learn ({template_type})...")
+        
         result = self.pipeline.learn(img, self.get_params())
         if result is not None:
             self.camera_panel.set_overlay(result)
             self.mode_changed.emit("learn")
+            
+            # Store the template
+            if template_type == "Crimped":
+                self._template_crimped = self.pipeline._template_gray.copy() if self.pipeline._template_gray is not None else None
+            elif template_type == "Uncrimped":
+                self._template_uncrimped = self.pipeline._template_gray.copy() if self.pipeline._template_gray is not None else None
+            
+            self._last_learned_type = template_type
+            
+            # Check sequence if enabled
+            if self.seq_check_box.isChecked():
+                self._check_sequence(template_type)
+            
             if not silent:
-                self.status_label.setText("Learn complete.")
+                self.status_label.setText(f"{template_type} template learned.")
+            
             # Update transform label
             ref = self.pipeline.ref_centre
             dx, dy, angle = self.pipeline.last_transform
@@ -377,22 +496,47 @@ class LearnTab(QWidget):
                 ref_txt = f"Ref centre: ({ref[0]:.0f}, {ref[1]:.0f}) px"
                 delta_txt = f"Δ Translation: ({dx:+.1f}, {dy:+.1f}) px  |  Δ Rotation: {angle:+.1f}°"
                 self.transform_label.setText(f"{ref_txt}\n{delta_txt}")
-            # Update template preview
-            self._update_template_preview(self.pipeline._template_gray)
+            
+            # Update both template previews
+            self._update_template_previews()
         else:
             if not silent:
                 self.status_label.setText("Learn failed - could not detect terminal outline.")
             self.transform_label.setText("")
 
-    def _update_template_preview(self, gray):
-        """Render the captured grayscale template crop in the preview label."""
-        PREV_W, PREV_H = 192, 108
+    def _check_sequence(self, template_type: str):
+        """Validate sequence alternation. Should alternate: Crimped-Uncrimped or vice versa."""
+        self._sequence_history.append(template_type)
+        
+        # Check if we have at least 2 items
+        if len(self._sequence_history) >= 2:
+            last_two = self._sequence_history[-2:]
+            if last_two[0] == last_two[1]:
+                # Two of the same type in sequence - MISCRIMPED DEFECT
+                self.status_label.setText(
+                    f"⚠️ SEQUENCE ERROR - Two {last_two[0]} in a row (Miscrimped Defect Detected!)"
+                )
+                self.status_label.setStyleSheet("color: #ff4444; font-weight: bold;")
+            else:
+                # Proper sequence
+                seq_str = " → ".join(self._sequence_history[-4:])
+                self.seq_status_label.setText(f"Sequence OK: {seq_str}")
+                self.seq_status_label.setStyleSheet("color: #88dd88; font-size: 10px;")
+
+    def _update_template_previews(self):
+        """Render both Crimped and Uncrimped templates in the preview labels."""
+        self._update_single_preview(self._template_crimped, self._tmpl_preview_crimped, "Crimped")
+        self._update_single_preview(self._template_uncrimped, self._tmpl_preview_uncrimped, "Uncrimped")
+
+    def _update_single_preview(self, gray, label_widget, name: str):
+        """Render a single grayscale template crop in a preview label."""
+        PREV_W, PREV_H = 160, 90
         if gray is None or gray.size == 0:
-            self._tmpl_preview.setPixmap(QPixmap())
-            self._tmpl_preview.setText("No template - run Learn first")
-            self._tmpl_preview.setStyleSheet(
+            label_widget.setPixmap(QPixmap())
+            label_widget.setText(f"Not learned")
+            label_widget.setStyleSheet(
                 "background-color: #111111; border: 1px dashed #444444;"
-                "border-radius: 0px; color: #555555; font-size: 10px;"
+                "border-radius: 0px; color: #555555; font-size: 9px;"
             )
             return
         h, w = gray.shape[:2]
@@ -408,19 +552,72 @@ class LearnTab(QWidget):
         painter.drawPixmap((PREV_W - nw) // 2, (PREV_H - nh) // 2,
                            QPixmap.fromImage(qimg.copy()))
         painter.end()
-        self._tmpl_preview.setPixmap(canvas)
-        self._tmpl_preview.setText("")
-        self._tmpl_preview.setStyleSheet(
-            "background-color: #111111; border: 1px solid #555555; border-radius: 0px;"
+        label_widget.setPixmap(canvas)
+        label_widget.setText("")
+        label_widget.setStyleSheet(
+            "background-color: #111111; border: 1px solid #88dd88; border-radius: 0px;"
         )
 
     def on_reset(self):
+        """Reset all templates, sequence history, and pipeline."""
         self.pipeline.reset_reference()
         self.camera_panel.reset_overlay()
         self.mode_changed.emit("none")
-        self.status_label.setText("Overlay cleared. Template reset.")
+        
+        # Clear both templates
+        self._template_crimped = None
+        self._template_uncrimped = None
+        self._last_learned_type = None
+        self._sequence_history = []
+        
+        self.status_label.setText("All templates reset.")
         self.transform_label.setText("")
-        self._update_template_preview(None)
+        
+        # Update both preview labels
+        self._update_single_preview(None, self._tmpl_preview_crimped, "Crimped")
+        self._update_single_preview(None, self._tmpl_preview_uncrimped, "Uncrimped")
+        
+        # Reset sequence status if enabled
+        if self.seq_check_box.isChecked():
+            self.seq_status_label.setText("(enabled - tracking sequence)")
+            self.seq_status_label.setStyleSheet("color: #88dd88; font-size: 10px;")
+
+    def has_template_type(self, template_type: str) -> bool:
+        """Check if a template type has been learned."""
+        if template_type == "Crimped":
+            return self._template_crimped is not None
+        elif template_type == "Uncrimped":
+            return self._template_uncrimped is not None
+        return False
+
+    def is_sequence_check_enabled(self) -> bool:
+        """Check if sequence validation is enabled."""
+        return self.seq_check_box.isChecked()
+
+    def validate_sequence_and_report(self, received_template_type: str) -> tuple[bool, str]:
+        """
+        Validate received image against sequence. Called during inspection on received images.
+        Returns (is_valid, message).
+        """
+        if not self.is_sequence_check_enabled():
+            return True, ""
+        
+        self._sequence_history.append(received_template_type)
+        
+        # Check if we have at least 2 items
+        if len(self._sequence_history) >= 2:
+            last_two = self._sequence_history[-2:]
+            if last_two[0] == last_two[1]:
+                # Two of the same type in sequence - MISCRIMPED DEFECT
+                seq_str = " → ".join(self._sequence_history[-4:])
+                msg = f"MISCRIMPED: Two {last_two[0]} in sequence - {seq_str}"
+                return False, msg
+            else:
+                # Proper sequence
+                seq_str = " → ".join(self._sequence_history[-4:])
+                return True, f"Sequence OK: {seq_str}"
+        
+        return True, ""
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -477,13 +674,6 @@ class RoiTab(QWidget):
         learn_inner.setContentsMargins(8, 8, 8, 8)
         learn_inner.setSpacing(6)
 
-        hint = QLabel(
-            "Load an image with NO wire, then click Learn to\n"
-            "capture the bare terminal as a reference template."
-        )
-        hint.setStyleSheet("color: #777777; font-size: 10px;")
-        hint.setWordWrap(True)
-        learn_inner.addWidget(hint)
 
         self.learn_no_wire_btn = QPushButton("Learn (No Wire)")
         self.learn_no_wire_btn.setObjectName("learn_no_wire_btn")
@@ -511,23 +701,15 @@ class RoiTab(QWidget):
         baseline_inner.setContentsMargins(8, 8, 8, 8)
         baseline_inner.setSpacing(6)
 
-        bl_hint = QLabel(
-            "Click a button then click on the ROI preview to set that baseline.\n"
-            "Cyan line = H baseline (wire height)\n"
-            "Magenta line = V baseline (wire thickness)"
-        )
-        bl_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        bl_hint.setWordWrap(True)
-        baseline_inner.addWidget(bl_hint)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self.set_h_btn = QPushButton("Set H Baseline")
         self.set_h_btn.setMinimumHeight(28)
-        self.set_h_btn.setToolTip("Click then click the preview to set the horizontal (height) baseline")
+
         self.set_v_btn = QPushButton("Set V Baseline")
         self.set_v_btn.setMinimumHeight(28)
-        self.set_v_btn.setToolTip("Click then click the preview to set the vertical (thickness) baseline")
+
         btn_row.addWidget(self.set_h_btn)
         btn_row.addWidget(self.set_v_btn)
         baseline_inner.addLayout(btn_row)
@@ -567,12 +749,6 @@ class RoiTab(QWidget):
         wl = QVBoxLayout(wire_group)
         wl.setContentsMargins(10, 10, 10, 10)
         wl.setSpacing(7)
-        wire_hint = QLabel(
-            "Set the grayscale range of wire pixels using the histogram below."
-        )
-        wire_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        wire_hint.setWordWrap(True)
-        wl.addWidget(wire_hint)
         self._wire_hist_widget = HistogramWidget()
         wl.addWidget(self._wire_hist_widget)
         self.sl_wire_lower = LabeledSlider("Wire lower bound", 0, 254, 0)
@@ -587,22 +763,13 @@ class RoiTab(QWidget):
         cur_inner.setContentsMargins(8, 8, 8, 8)
         cur_inner.setSpacing(6)
 
-        cur_hint = QLabel(
-            "Load an image WITH wire, then click Update to see\n"
-            "the wire segmentation overlay and set baselines."
-        )
-        cur_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        cur_hint.setWordWrap(True)
-        cur_inner.addWidget(cur_hint)
 
         self._current_preview = RoiPreviewLabel(roi_index)
         cur_inner.addWidget(self._current_preview, alignment=Qt.AlignCenter)
 
         self.update_preview_btn = QPushButton("Update Current Preview")
         self.update_preview_btn.setMinimumHeight(28)
-        self.update_preview_btn.setToolTip(
-            "Update the preview with the current camera image and wire threshold overlay"
-        )
+
         cur_inner.addWidget(self.update_preview_btn)
 
         layout.addWidget(cur_group)
@@ -837,11 +1004,6 @@ class HistogramWidget(QWidget):
         self.setMinimumHeight(64)
         self.setMaximumHeight(80)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setToolTip(
-            "Grayscale histogram of the no-wire template.\n"
-            "Cyan line = lower bound   Orange line = upper bound\n"
-            "Green bars = pixels inside the selected range."
-        )
 
     def set_image(self, gray: np.ndarray):
         """Compute and cache the normalised histogram from a grayscale image."""
@@ -1058,24 +1220,23 @@ class InspectionTab(QWidget):
                 group.show()
             self._ad_status.hide()
             self.inspect_btn.setText("Inspect")
-            self.inspect_btn.setToolTip("Run inspection using only the checked criteria")
         else:
             # Hide CCV controls, show AD
             for group in self._roi_groups:
                 group.hide()
             self._ad_status.show()
             self.inspect_btn.setText("Run AD Inspection")
-            self.inspect_btn.setToolTip("Run anomaly detection inspection on the full frame")
         # Optionally, reset overlays/status
         self.on_reset()
 
     def __init__(self, camera_panel, camera_id: int, pipeline: VisionPipeline,
-                 criteria_tab: "CriteriaTab", roi_tabs: list = None, parent=None):
+                 criteria_tab: "CriteriaTab", learn_tab: "LearnTab" = None, roi_tabs: list = None, parent=None):
         super().__init__(parent)
         self.camera_panel = camera_panel
         self.camera_id = camera_id
         self.pipeline = pipeline
         self.criteria_tab = criteria_tab
+        self.learn_tab = learn_tab  # Reference to LearnTab for sequence checking
         self._roi_tabs = roi_tabs or []  # RoiTab instances to refresh after inspect
 
         # Connect ROI signal once
@@ -1107,11 +1268,11 @@ class InspectionTab(QWidget):
 
         self.inspect_btn = QPushButton("Inspect")
         self.inspect_btn.setObjectName("inspect_btn")
-        self.inspect_btn.setToolTip("Run inspection using the selected mode")
+
 
         self.reset_btn = QPushButton("Reset")
         self.reset_btn.setObjectName("reset_btn")
-        self.reset_btn.setToolTip("Remove all overlays and restore original image")
+
 
         for btn in (self.inspect_btn, self.reset_btn):
             btn.setMinimumHeight(34)
@@ -1193,10 +1354,6 @@ class InspectionTab(QWidget):
         preview = RoiPreviewLabel(roi_index)
         layout.addWidget(preview, alignment=Qt.AlignCenter)
 
-        hint = QLabel(f"Define in ROI {label_num} tab")
-        hint.setStyleSheet("color: #555555; font-size: 10px;")
-        hint.setAlignment(Qt.AlignCenter)
-        layout.addWidget(hint)
 
         return group, preview
 
@@ -1233,14 +1390,12 @@ class InspectionTab(QWidget):
                         group.show()
                     self._ad_status.hide()
                     self.inspect_btn.setText("Inspect")
-                    self.inspect_btn.setToolTip("Run inspection using only the checked criteria")
                 else:
                     # Hide CCV controls, show AD
                     for group in self._roi_groups:
                         group.hide()
                     self._ad_status.show()
                     self.inspect_btn.setText("Run AD Inspection")
-                    self.inspect_btn.setToolTip("Run anomaly detection inspection on the full frame")
                 # Optionally, reset overlays/status
                 self.on_reset()
         img = self.camera_panel.original_image
@@ -1354,6 +1509,18 @@ class InspectionTab(QWidget):
         self._template_transform_label.setText("-")
         for lbl in self._roi_transform_labels:
             lbl.setText("-")
+
+    def validate_received_image_sequence(self, template_type: str) -> tuple[bool, str]:
+        """
+        Validate received image against sequence during live inspection.
+        Returns (is_valid, message).
+        """
+        if not self.learn_tab or not self.learn_tab.is_sequence_check_enabled():
+            return True, ""
+        
+        return self.learn_tab.validate_sequence_and_report(template_type)
+
+
 # ──────────────────────────────────────────────────────────────────────
 # AD sub-tabs - background training worker
 # ──────────────────────────────────────────────────────────────────────
@@ -1624,7 +1791,7 @@ class _AccuracyPlot(QWidget):
 # ──────────────────────────────────────────────────────────────────────
 
 class SIADTab(QWidget):
-    """EfficientAD student-teacher anomaly detection tab (AD sub-tab)."""
+    """Vision student-teacher anomaly detection tab (Vision sub-tab)."""
 
     _SS_OK  = "color: #dddddd; font-size: 10px; padding: 2px;"
     _SS_BAD = "color: #888888; font-size: 10px; padding: 2px;"
@@ -1633,11 +1800,12 @@ class SIADTab(QWidget):
     operator_mode_requested = pyqtSignal()
 
     def __init__(self, camera_panel, camera_id: int,
-                 pipeline: VisionPipeline, parent=None):
+                 pipeline: VisionPipeline, learn_tab: "LearnTab" = None, parent=None):
         super().__init__(parent)
         self.camera_panel = camera_panel
         self.camera_id    = camera_id
         self.pipeline     = pipeline
+        self.learn_tab    = learn_tab  # Reference to LearnTab for template type checking
         self._samples:    list = []    # OK (good) BGR crops for training
         self._ng_samples: list = []    # NG (defective) BGR crops for validation
         self._worker      = None       # _ContinuousTrainWorker | None
@@ -1661,19 +1829,6 @@ class SIADTab(QWidget):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
-        # ── Header ──
-        hdr = QLabel("\u26a1 EfficientAD \u2014 Student-Teacher Anomaly Detection")
-        hdr.setStyleSheet("font-size: 12px; font-weight: bold; color: #dddddd;")
-        layout.addWidget(hdr)
-
-        desc = QLabel(
-            "A frozen pretrained ResNet-18 acts as the teacher. "
-            "A small student CNN is trained to mimic it on your good images. "
-            "High student\u2013teacher disagreement at inference \u2192 anomaly."
-        )
-        desc.setStyleSheet("color: #888888; font-size: 10px;")
-        desc.setWordWrap(True)
-        layout.addWidget(desc)
 
         if self._engine is None:
             warn_text = (
@@ -1698,13 +1853,6 @@ class SIADTab(QWidget):
         ref_grp = QGroupBox("Good-Image Reference Bank")
         rg = QVBoxLayout(ref_grp)
         rg.setContentsMargins(8, 8, 8, 8); rg.setSpacing(5)
-        ref_hint = QLabel(
-            "Add defect-free images (or ROI crops) here.\n"
-            f"Minimum {min_n} images required before training."
-        )
-        ref_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        ref_hint.setWordWrap(True)
-        rg.addWidget(ref_hint)
         self._sample_count_lbl = QLabel("Good images: 0")
         self._sample_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
         rg.addWidget(self._sample_count_lbl)
@@ -1734,7 +1882,7 @@ class SIADTab(QWidget):
         ok_btn_row.addWidget(self._add_ok_btn)
         imp_ok_btn = QPushButton("Import OK Images")
         imp_ok_btn.setMinimumHeight(28)
-        imp_ok_btn.setToolTip("Select multiple image files to add to the OK bank.")
+
         imp_ok_btn.clicked.connect(self._on_import_ok)
         imp_ok_btn.setEnabled(self._engine is not None)
         ok_btn_row.addWidget(imp_ok_btn)
@@ -1750,13 +1898,6 @@ class SIADTab(QWidget):
         ng_grp = QGroupBox("NG Image Bank  (validation only - not used for training)")
         ngg = QVBoxLayout(ng_grp)
         ngg.setContentsMargins(8, 8, 8, 8); ngg.setSpacing(5)
-        ng_hint = QLabel(
-            "Add defective images here. They are NOT used during training "
-            "- only for computing the OK/NG separation score per epoch."
-        )
-        ng_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        ng_hint.setWordWrap(True)
-        ngg.addWidget(ng_hint)
         self._ng_sample_count_lbl = QLabel("NG images: 0")
         self._ng_sample_count_lbl.setStyleSheet("color: #aaaaaa; font-size: 10px;")
         ngg.addWidget(self._ng_sample_count_lbl)
@@ -1782,7 +1923,7 @@ class SIADTab(QWidget):
         imp_ng_btn = QPushButton("Import NG Images")
         imp_ng_btn.setMinimumHeight(28)
         imp_ng_btn.setStyleSheet("color: #aaaaaa;")
-        imp_ng_btn.setToolTip("Select multiple defective image files to add to the NG bank.")
+
         imp_ng_btn.clicked.connect(self._on_import_ng)
         imp_ng_btn.setEnabled(self._engine is not None)
         ng_btn_row.addWidget(imp_ng_btn)
@@ -1804,7 +1945,7 @@ class SIADTab(QWidget):
         self._plot = _AccuracyPlot()
         tng.addWidget(self._plot)
         train_btn_row = QHBoxLayout()
-        self._train_btn = QPushButton("\u25b6  Train EfficientAD")
+        self._train_btn = QPushButton("\u25b6  Train Vision")
         self._train_btn.setMinimumHeight(32)
         self._train_btn.clicked.connect(self._on_train)
         self._train_btn.setEnabled(False)
@@ -1826,27 +1967,29 @@ class SIADTab(QWidget):
         persist_grp = QGroupBox("Model File")
         pg = QVBoxLayout(persist_grp)
         pg.setContentsMargins(8, 8, 8, 8); pg.setSpacing(6)
-        model_hint = QLabel(
-            "Trained models are auto-saved with date and time. "
-            "Select a model below to use it."
+        self._model_list = QListWidget()
+        self._model_list.setMinimumHeight(120)
+        self._model_list.setMaximumHeight(200)
+        self._model_list.setStyleSheet(
+            "QListWidget { background: #1a1a1a; border: 1px solid #333333; }"
+            "QListWidget::item { color: #aaaaaa; font-size: 10px; padding: 4px; }"
+            "QListWidget::item:hover { background: #2a2a2a; }"
+            "QListWidget::item:selected { background: #444444; color: #ffffff; }"
         )
-        model_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        model_hint.setWordWrap(True)
-        pg.addWidget(model_hint)
-        self._model_combo = QComboBox()
-        self._model_combo.setMinimumHeight(28)
-        self._model_combo.currentIndexChanged.connect(self._on_model_selected)
-        self._model_combo.setEnabled(self._engine is not None)
-        pg.addWidget(self._model_combo)
+        self._model_list.itemClicked.connect(self._on_model_item_clicked)
+        self._model_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._model_list.customContextMenuRequested.connect(self._on_model_context_menu)
+        self._model_list.setEnabled(self._engine is not None)
+        pg.addWidget(self._model_list)
         layout.addWidget(persist_grp)
+        
+        self._selected_model_path = None  # Track currently selected model path
 
         # ── Inference ──
         infer_grp = QGroupBox("Inspection")
         ig = QVBoxLayout(infer_grp)
         ig.setContentsMargins(8, 8, 8, 8); ig.setSpacing(5)
         self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
-        self.sl_threshold.setToolTip(
-            "Quality score above threshold = PASS, below = FAIL (0–100 maps to 0.00–1.00).")
         ig.addWidget(self.sl_threshold)
         viz_row = QHBoxLayout()
         viz_lbl = QLabel("Anomaly display:")
@@ -1877,7 +2020,7 @@ class SIADTab(QWidget):
         )
         self.run_btn.setEnabled(False)
         ig.addWidget(self.run_btn)
-        self._auto_btn = QPushButton("\u27f3  Auto Inspect")
+        self._auto_btn = QPushButton("Auto Inspect")
         self._auto_btn.setMinimumHeight(30)
         self._auto_btn.setCheckable(True)
         self._auto_btn.setStyleSheet(
@@ -1888,7 +2031,7 @@ class SIADTab(QWidget):
         self._auto_btn.setEnabled(False)
         ig.addWidget(self._auto_btn)
 
-        self._operator_btn = QPushButton("\U0001f5a5  Operator Mode")
+        self._operator_btn = QPushButton("Operator Mode")
         self._operator_btn.setMinimumHeight(30)
         self._operator_btn.setStyleSheet(
             "QPushButton { background: #1e1e1e; color: #aaaaaa;"
@@ -1928,8 +2071,6 @@ class SIADTab(QWidget):
         self._train_btn.setEnabled(can_train)
         self._train_btn.setVisible(not training)
         self._stop_btn.setVisible(training)
-        if not can_train and n < min_n and not training:
-            self._train_btn.setToolTip(f"Need \u2265 {min_n} images (have {n}).")
         if self._engine.trained:
             self._train_status.setText(
                 f"Trained: {self._engine.n_crops_trained} crops  "
@@ -1982,20 +2123,74 @@ class SIADTab(QWidget):
         self._ng_bank_list.addItem(item)
 
     def _refresh_model_list(self, select_name: str = None):
-        """Reload saved EfficientAD models into the dropdown."""
-        if not hasattr(self, "_model_combo"):
+        """Reload saved EfficientAD models into the list."""
+        if not hasattr(self, "_model_list"):
             return
         models = sorted(self._model_dir.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        self._model_combo.blockSignals(True)
-        self._model_combo.clear()
-        self._model_combo.addItem("Select saved model...", None)
+        self._model_list.blockSignals(True)
+        self._model_list.clear()
         for p in models:
-            self._model_combo.addItem(p.name, str(p))
-        self._model_combo.blockSignals(False)
+            item = QListWidgetItem(p.name)
+            item.setData(Qt.UserRole, str(p))  # Store full path as user data
+            self._model_list.addItem(item)
+        self._model_list.blockSignals(False)
+        
+        # Select the model if specified
         if select_name:
-            idx = self._model_combo.findText(select_name)
-            if idx >= 0:
-                self._model_combo.setCurrentIndex(idx)
+            for i in range(self._model_list.count()):
+                if self._model_list.item(i).text() == select_name:
+                    self._model_list.setCurrentRow(i)
+                    self._selected_model_path = str(self._model_dir / select_name)
+                    break
+
+    def recipe_state(self, folder: Path) -> dict:
+        state = {"threshold": self.sl_threshold.value(), "viz_style": self._viz_combo.currentData(),
+                 "model": None, "ok_images": [], "ng_images": []}
+        if self._selected_model_path and Path(self._selected_model_path).exists():
+            shutil.copy2(self._selected_model_path, folder / "model.pt")
+            state["model"] = "model.pt"
+        for key, images in (("ok_images", self._samples), ("ng_images", self._ng_samples)):
+            prefix = "ok" if key == "ok_images" else "ng"
+            for index, image in enumerate(images):
+                filename = f"{prefix}_{index:04d}.png"
+                cv2.imwrite(str(folder / filename), image)
+                state[key].append(filename)
+        return state
+
+    def load_recipe_state(self, state: dict, folder: Path) -> None:
+        self._samples = [cv2.imread(str(folder / name)) for name in state.get("ok_images", [])]
+        self._ng_samples = [cv2.imread(str(folder / name)) for name in state.get("ng_images", [])]
+        self._samples = [image for image in self._samples if image is not None]
+        self._ng_samples = [image for image in self._ng_samples if image is not None]
+        self._refresh_reference_banks()
+        self.sl_threshold._slider.setValue(int(state.get("threshold", self.sl_threshold.value())))
+        viz_style = state.get("viz_style")
+        if viz_style:
+            index = self._viz_combo.findData(viz_style)
+            if index >= 0:
+                self._viz_combo.setCurrentIndex(index)
+        model_name = state.get("model")
+        if model_name and (folder / model_name).exists() and self._engine is not None:
+            model_path = folder / model_name
+            self._engine.load(str(model_path))
+            self._selected_model_path = str(model_path)
+            self._model_list.blockSignals(True)
+            self._model_list.clear()
+            model_item = QListWidgetItem(model_path.name)
+            model_item.setData(Qt.UserRole, str(model_path))
+            self._model_list.addItem(model_item)
+            self._model_list.setCurrentItem(model_item)
+            self._model_list.blockSignals(False)
+        self._refresh_ui()
+
+    def _refresh_reference_banks(self) -> None:
+        """Rebuild reference-bank thumbnails after loading persisted images."""
+        self._bank_list.clear()
+        self._ng_bank_list.clear()
+        for image in self._samples:
+            self._add_thumbnail(image)
+        for image in self._ng_samples:
+            self._add_ng_thumbnail(image)
 
     # ── slots ──
 
@@ -2190,7 +2385,7 @@ class SIADTab(QWidget):
         if self._auto_worker is not None:
             self._auto_worker.request_stop()
             self._auto_worker = None
-            self._auto_btn.setText("\u27f3  Auto Inspect")
+            self._auto_btn.setText("Auto Inspect")
             self._auto_btn.setChecked(False)
         self._plot.clear()
         self._epoch_lbl.setText("Epoch: -  |  Accuracy: -  |  Best: -")
@@ -2272,18 +2467,102 @@ class SIADTab(QWidget):
         self.status_label.setText(status_msg)
         self._refresh_ui()
 
-    def _on_model_selected(self, index: int):
+    def _on_model_item_clicked(self, item: QListWidgetItem):
+        """Handle left-click on a model item to select and load it."""
         if self._engine is None:
             return
-        path = self._model_combo.itemData(index)
+        path = item.data(Qt.UserRole)
         if not path:
             return
         try:
             self._engine.load(path)
+            self._selected_model_path = path
             self._refresh_ui()
-            self.status_label.setText(f"Model selected: {Path(path).name}")
+            self.status_label.setText(f"Model selected: {item.text()}")
         except Exception as exc:
             self.status_label.setText(f"Load error: {exc}")
+
+    def _on_model_context_menu(self, position: QPoint):
+        """Show context menu for model operations (rename, delete)."""
+        item = self._model_list.itemAt(position)
+        if not item:
+            return
+        
+        menu = QMenu(self)
+        rename_action = QAction("Rename", self)
+        delete_action = QAction("Delete", self)
+        
+        rename_action.triggered.connect(lambda: self._rename_model(item))
+        delete_action.triggered.connect(lambda: self._delete_model(item))
+        
+        menu.addAction(rename_action)
+        menu.addAction(delete_action)
+        menu.exec_(self._model_list.mapToGlobal(position))
+
+    def _rename_model(self, item: QListWidgetItem):
+        """Rename a model file."""
+        old_name = item.text()
+        old_path = Path(item.data(Qt.UserRole))
+        
+        # Ask for new name
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Model", 
+            f"Enter new name (without .pt):",
+            text=old_name.replace('.pt', '')
+        )
+        
+        if not ok or not new_name:
+            return
+        
+        # Ensure .pt extension
+        if not new_name.endswith('.pt'):
+            new_name += '.pt'
+        
+        # Check if name already exists
+        new_path = self._model_dir / new_name
+        if new_path.exists() and str(new_path) != str(old_path):
+            QMessageBox.warning(self, "Error", f"Model '{new_name}' already exists.")
+            return
+        
+        try:
+            old_path.rename(new_path)
+            
+            # If this was the selected model, update the path
+            if self._selected_model_path == str(old_path):
+                self._selected_model_path = str(new_path)
+            
+            self._refresh_model_list(select_name=new_name)
+            self.status_label.setText(f"Model renamed to: {new_name}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Rename Error", str(exc))
+
+    def _delete_model(self, item: QListWidgetItem):
+        """Delete a model file."""
+        model_name = item.text()
+        model_path = Path(item.data(Qt.UserRole))
+        
+        reply = QMessageBox.question(
+            self, "Confirm Delete",
+            f"Delete model '{model_name}'?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        
+        if reply != QMessageBox.Yes:
+            return
+        
+        try:
+            model_path.unlink()
+            
+            # If this was the selected model, clear selection
+            if self._selected_model_path == str(model_path):
+                self._selected_model_path = None
+                self.status_label.setText("Model deleted. Select another model to continue.")
+            else:
+                self.status_label.setText(f"Model '{model_name}' deleted.")
+            
+            self._refresh_model_list()
+        except Exception as exc:
+            QMessageBox.critical(self, "Delete Error", str(exc))
 
     # ── Auto Inspect ──────────────────────────────────────────────────────────
 
@@ -2309,7 +2588,7 @@ class SIADTab(QWidget):
         )
         self._auto_worker.result_ready.connect(self._on_auto_inspect_result)
         self._auto_worker.finished.connect(self._on_auto_inspect_finished)
-        self._auto_btn.setText("\u25a0  Stop Auto Inspect")
+        self._auto_btn.setText("Stop Auto Inspect")
         self._auto_btn.setChecked(True)
         self.run_btn.setEnabled(False)
         self._train_btn.setEnabled(False)
@@ -2327,7 +2606,7 @@ class SIADTab(QWidget):
 
     def _on_auto_inspect_finished(self, total: int, pass_count: int, fail_count: int):
         self._auto_worker = None
-        self._auto_btn.setText("\u27f3  Auto Inspect")
+        self._auto_btn.setText("Auto Inspect")
         self._auto_btn.setChecked(False)
         self.camera_panel.set_fps_visible(True)
         self.status_label.setText(
@@ -2356,8 +2635,15 @@ class SIADTab(QWidget):
                 "TEST RUN active - waiting for a camera image...")
             return
         self._test_run_busy = True
-        self.status_label.setText("TEST RUN - running EfficientAD...")
+        self.status_label.setText("TEST RUN - running Vision...")
         try:
+            # Check if Vision AD should run only on Crimped images
+            # Vision AD only runs if Crimped template exists
+            if self.learn_tab and not self.learn_tab.has_template_type("Crimped"):
+                self.status_label.setText("Vision AD skipped - Crimped template not learned yet.")
+                self._test_run_busy = False
+                return
+            
             t0 = time.perf_counter()
             result_img, report, abs_rois = self.pipeline.inspect_siad(
                 img, self.camera_panel.rois,
@@ -2369,9 +2655,13 @@ class SIADTab(QWidget):
             if result_img is not None:
                 _draw_inspection_time(result_img, elapsed_ms)
                 self.camera_panel.set_overlay(result_img)
-            self.status_label.setText(report or "EfficientAD complete.")
+            
+            # During received image phase, validate sequence if enabled
+            # Note: This is a manual test run, so sequence check doesn't apply here
+            # It will be applied during automatic received image inspection
+            self.status_label.setText(report or "Vision complete.")
         except Exception as exc:
-            self.status_label.setText(f"EfficientAD run error: {exc}")
+            self.status_label.setText(f"Vision run error: {exc}")
         finally:
             self._test_run_busy = False
 
@@ -2519,14 +2809,6 @@ class MIADTab(QWidget):
         og.setContentsMargins(8, 8, 8, 8)
         og.setSpacing(6)
 
-        ok_hint = QLabel(
-            "Drag image files here, or use the buttons below.\n"
-            "Minimum 1 good image required to build the memory bank."
-        )
-        ok_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        ok_hint.setWordWrap(True)
-        og.addWidget(ok_hint)
-
         self._bank_list = _DropBankWidget(self)
         self._bank_list.images_dropped.connect(self._on_bank_drop)
         self._bank_list.setFixedHeight(96)
@@ -2560,14 +2842,6 @@ class MIADTab(QWidget):
         ng = QVBoxLayout(ng_group)
         ng.setContentsMargins(8, 8, 8, 8)
         ng.setSpacing(6)
-
-        ng_hint = QLabel(
-            "Add defective images here so Auto Inspect can cycle through "
-            "OK and NG images for live demo/validation."
-        )
-        ng_hint.setStyleSheet("color: #777777; font-size: 10px;")
-        ng_hint.setWordWrap(True)
-        ng.addWidget(ng_hint)
 
         self._ng_bank_list = _DropBankWidget(self)
         self._ng_bank_list.images_dropped.connect(self._on_ng_bank_drop)
@@ -2674,10 +2948,6 @@ class MIADTab(QWidget):
         ig.setSpacing(6)
 
         self.sl_threshold = LabeledSlider("Threshold", 0, 100, 50)
-        self.sl_threshold.setToolTip(
-            "Quality score below this threshold to FAIL.  "
-            "1 = 100 % (perfect) - lower = stricter detection."
-        )
         ig.addWidget(self.sl_threshold)
 
         viz_row = QHBoxLayout()
@@ -3226,15 +3496,16 @@ class CameraTab(QWidget):
         # ── Criteria sub-tab (created before Inspection so it can be passed in) ──
         self.criteria = CriteriaTab()
 
-        # ── Inspection first ──
-        self.inspection_tab = InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
-                                            roi_tabs=[roi1, roi2])
-        # Learn and AD now form one pipeline: Learn gates frames before AD.
+        # ── Learn tab (created before Inspection so it can be passed in) ──
         self.learn_tab = LearnTab(camera_panel, camera_id, self.pipeline)
+
+        # ── Inspection ──
+        self.inspection_tab = InspectionTab(camera_panel, camera_id, self.pipeline, self.criteria,
+                                            learn_tab=self.learn_tab, roi_tabs=[roi1, roi2])
+        # Learn and Vision now form one pipeline: Learn gates frames before Vision.
         sub_tabs.addTab(_wrap(self.learn_tab), "Learn")
-        sub_tabs.addTab(_wrap(self.criteria), "Criteria")
-        self.siad_tab = SIADTab(camera_panel, camera_id, self.pipeline)
-        sub_tabs.addTab(_wrap(self.siad_tab), "AD")
+        self.siad_tab = SIADTab(camera_panel, camera_id, self.pipeline, learn_tab=self.learn_tab)
+        sub_tabs.addTab(_wrap(self.siad_tab), "Vision")
 
         self.learn_tab.mode_changed.connect(self._on_learn_mode_changed)
         self.inspection_tab.mode_changed.connect(self._on_inspect_mode_changed)
@@ -3317,9 +3588,9 @@ class DualInspectionTab(QWidget):
         camera_sel_layout.setContentsMargins(8, 8, 8, 8)
         camera_sel_layout.setSpacing(6)
         self.sl_use_cam1 = LabeledSlider("Use Camera 1", 0, 1, 1)
-        self.sl_use_cam1.setToolTip("Set to 1 to include Camera 1 in global inspection, 0 to skip.")
+
         self.sl_use_cam2 = LabeledSlider("Use Camera 2", 0, 1, 1)
-        self.sl_use_cam2.setToolTip("Set to 1 to include Camera 2 in global inspection, 0 to skip.")
+
         camera_sel_layout.addWidget(self.sl_use_cam1)
         camera_sel_layout.addWidget(self.sl_use_cam2)
         layout.addWidget(camera_sel_group)
@@ -3332,17 +3603,17 @@ class DualInspectionTab(QWidget):
         self.inspect_btn = QPushButton("Inspect All")
         self.inspect_btn.setObjectName("inspect_btn")
         self.inspect_btn.setMinimumHeight(34)
-        self.inspect_btn.setToolTip("Run inspection on both cameras simultaneously")
+
 
         self.auto_btn = QPushButton("Auto Inspect")
         self.auto_btn.setObjectName("auto_inspect_btn")
         self.auto_btn.setMinimumHeight(34)
-        self.auto_btn.setToolTip("Enable autonomous inspection trigger for both cameras")
+
 
         self.reset_btn = QPushButton("Reset All")
         self.reset_btn.setObjectName("reset_btn")
         self.reset_btn.setMinimumHeight(34)
-        self.reset_btn.setToolTip("Reset overlays and ROI boxes on both cameras")
+
 
         action_layout.addWidget(self.inspect_btn)
         action_layout.addWidget(self.auto_btn)
@@ -3455,7 +3726,7 @@ class DualInspectionTab(QWidget):
             return
         lbl = QLabel()
         lbl.setPixmap(self._to_thumb_pixmap(result_img))
-        lbl.setToolTip(report or "AD result")
+
         lbl.setStyleSheet("border: 1px solid #444444; padding: 1px;")
         col = self._history_columns[cam_idx]
         self._history_labels[cam_idx].insert(0, lbl)
@@ -3588,8 +3859,12 @@ class DualInspectionTab(QWidget):
 class _RecipePlaceholder(QWidget):
     """Recipe management tab - list with Create / Edit / Delete actions."""
 
-    def __init__(self, parent=None):
+    def __init__(self, settings_panel, camera_settings, parent=None):
         super().__init__(parent)
+        self._settings_panel = settings_panel
+        self._camera_settings = camera_settings
+        self._recipe_dir = Path(__file__).resolve().parents[1] / "files" / "recipes"
+        self._recipe_dir.mkdir(parents=True, exist_ok=True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
@@ -3621,6 +3896,9 @@ class _RecipePlaceholder(QWidget):
             "}"
         )
         layout.addWidget(self._list, stretch=1)
+        for folder in sorted(self._recipe_dir.iterdir()):
+            if folder.is_dir() and (folder / "recipe.json").exists():
+                self._list.addItem(QListWidgetItem(folder.name))
 
         # ── Bottom action buttons ──
         btn_row = QHBoxLayout()
@@ -3661,7 +3939,10 @@ class _RecipePlaceholder(QWidget):
         btn_row.addWidget(self._btn_delete)
         layout.addLayout(btn_row)
 
-        # ── Load button (full-width, below action row) ──
+        # ── Load and Save buttons ──
+        recipe_io_row = QHBoxLayout()
+        recipe_io_row.setSpacing(6)
+
         self._btn_load = QPushButton("Load")
         self._btn_load.setEnabled(False)
         self._btn_load.setStyleSheet(
@@ -3672,7 +3953,19 @@ class _RecipePlaceholder(QWidget):
             "QPushButton:disabled { background-color: #1a1a1a; color: #444444;"
             " border-color: #2a2a2a; }"
         )
-        layout.addWidget(self._btn_load)
+        self._btn_save = QPushButton("Save")
+        self._btn_save.setEnabled(False)
+        self._btn_save.setStyleSheet(
+            "QPushButton { background-color: #2a2a2a; color: #cccccc;"
+            " border: 1px solid #555555; padding: 6px 10px; }"
+            "QPushButton:hover { background-color: #3a3a3a; color: #ffffff; }"
+            "QPushButton:pressed { background-color: #1e1e1e; }"
+            "QPushButton:disabled { background-color: #1a1a1a; color: #444444;"
+            " border-color: #2a2a2a; }"
+        )
+        recipe_io_row.addWidget(self._btn_load)
+        recipe_io_row.addWidget(self._btn_save)
+        layout.addLayout(recipe_io_row)
 
         # ── Connections ──
         self._list.itemSelectionChanged.connect(self._on_selection_changed)
@@ -3680,6 +3973,7 @@ class _RecipePlaceholder(QWidget):
         self._btn_edit.clicked.connect(self._on_edit)
         self._btn_delete.clicked.connect(self._on_delete)
         self._btn_load.clicked.connect(self._on_load)
+        self._btn_save.clicked.connect(self._on_save)
 
     # ------------------------------------------------------------------
 
@@ -3688,13 +3982,20 @@ class _RecipePlaceholder(QWidget):
         self._btn_edit.setEnabled(has)
         self._btn_delete.setEnabled(has)
         self._btn_load.setEnabled(has)
+        self._btn_save.setEnabled(has)
 
     def _on_create(self):
         name, ok = QInputDialog.getText(self, "New Recipe", "Recipe name:")
         if ok and name.strip():
             name = name.strip()
+            folder = self._recipe_dir / name
+            if folder.exists():
+                QMessageBox.warning(self, "Create Recipe", "A recipe with that name already exists.")
+                return
+            folder.mkdir(parents=True)
             self._list.addItem(QListWidgetItem(name))
             self._list.setCurrentRow(self._list.count() - 1)
+            self._save_recipe(name)
 
     def _on_edit(self):
         item = self._list.currentItem()
@@ -3702,7 +4003,14 @@ class _RecipePlaceholder(QWidget):
             return
         name, ok = QInputDialog.getText(self, "Rename Recipe", "New name:", text=item.text())
         if ok and name.strip():
-            item.setText(name.strip())
+            new_name = name.strip()
+            old_folder = self._recipe_dir / item.text()
+            new_folder = self._recipe_dir / new_name
+            if new_folder.exists() and new_folder != old_folder:
+                QMessageBox.warning(self, "Rename Recipe", "A recipe with that name already exists.")
+                return
+            old_folder.rename(new_folder)
+            item.setText(new_name)
 
     def _on_delete(self):
         item = self._list.currentItem()
@@ -3715,16 +4023,47 @@ class _RecipePlaceholder(QWidget):
             QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
+            shutil.rmtree(self._recipe_dir / item.text(), ignore_errors=True)
             self._list.takeItem(self._list.row(item))
 
     def _on_load(self):
         item = self._list.currentItem()
         if item is None:
             return
-        QMessageBox.information(
-            self, "Load Recipe",
-            f'Recipe "{item.text()}" loaded.\n\n(Full load behaviour not yet implemented.)',
-        )
+        self._load_recipe(item.text())
+
+    def _on_save(self):
+        item = self._list.currentItem()
+        if item is None:
+            return
+        try:
+            self._save_recipe(item.text())
+            QMessageBox.information(self, "Save Recipe", f'Recipe "{item.text()}" updated.')
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Recipe", f"Could not save recipe: {exc}")
+
+    def _save_recipe(self, name: str):
+        folder = self._recipe_dir / name
+        data = {"camera": self._camera_settings(), "cameras": {}}
+        for camera_id, tab in ((1, self._settings_panel.cam1_tab), (2, self._settings_panel.cam2_tab)):
+            data["cameras"][str(camera_id)] = {
+                "learn": tab.learn_tab.recipe_state(folder),
+                "vision": tab.siad_tab.recipe_state(folder),
+            }
+        (folder / "recipe.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _load_recipe(self, name: str):
+        folder = self._recipe_dir / name
+        try:
+            data = json.loads((folder / "recipe.json").read_text(encoding="utf-8"))
+            self._camera_settings(data.get("camera", {}), apply=True)
+            for camera_id, tab in ((1, self._settings_panel.cam1_tab), (2, self._settings_panel.cam2_tab)):
+                state = data.get("cameras", {}).get(str(camera_id), {})
+                tab.learn_tab.load_recipe_state(state.get("learn", {}), folder)
+                tab.siad_tab.load_recipe_state(state.get("vision", {}), folder)
+            QMessageBox.information(self, "Load Recipe", f'Recipe "{name}" loaded.')
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Recipe", f"Could not load recipe: {exc}")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -4479,12 +4818,13 @@ class OperatorWindow(QWidget):
 
 class SettingsPanel(QWidget):
 
-    def __init__(self, camera1_panel, camera2_panel, parent=None):
+    def __init__(self, camera1_panel, camera2_panel, camera_settings=None, parent=None):
         super().__init__(parent)
         self.setMinimumWidth(420)
         self.setMaximumWidth(700)
         self._camera1_panel = camera1_panel
         self._camera2_panel = camera2_panel
+        self._camera_settings = camera_settings or (lambda *args, **kwargs: {})
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -4517,7 +4857,7 @@ class SettingsPanel(QWidget):
         self._tabs = QTabWidget()
         self._tabs.addTab(self.cam1_tab, "Camera 1")
         self._tabs.addTab(self.cam2_tab, "Camera 2")
-        self._tabs.addTab(_RecipePlaceholder(), "Recipe")
+        self._tabs.addTab(_RecipePlaceholder(self, self._camera_settings), "Recipe")
 
         layout.addWidget(self._tabs)
 
