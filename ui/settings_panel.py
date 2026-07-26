@@ -12,6 +12,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import app_paths
+
 from vision.pipeline import VisionPipeline, draw_anomaly_regions
 _AD_ENGINE_ERR = None
 try:
@@ -1798,6 +1800,10 @@ class SIADTab(QWidget):
     _SS_MID = "color: #aaaaaa; font-size: 10px; padding: 2px;"
 
     operator_mode_requested = pyqtSignal()
+    # Emitted every time _run_test_inspection() produces a live result, so
+    # OperatorWindow can reuse the exact same inspection function as TEST RUN
+    # instead of sampling from the stored OK/NG image banks.
+    operator_result = pyqtSignal(object, object, bool)   # raw, overlay, is_fail
 
     def __init__(self, camera_panel, camera_id: int,
                  pipeline: VisionPipeline, learn_tab: "LearnTab" = None, parent=None):
@@ -1811,8 +1817,8 @@ class SIADTab(QWidget):
         self._worker      = None       # _ContinuousTrainWorker | None
         self._auto_worker = None       # _AutoInspectWorker | None
         self._test_run_busy = False
-        self._model_dir = Path(__file__).resolve().parents[1] / "models" / "efficientad"
-        self._model_dir.mkdir(parents=True, exist_ok=True)
+        self._operator_active = False  # True while Operator Mode window is open
+        self._model_dir = app_paths.models_dir()
 
         # Create engine when torch is available; keep failure details for UI.
         engine_err = _AD_ENGINE_ERR
@@ -2198,7 +2204,7 @@ class SIADTab(QWidget):
         """Handle each newly received center-panel camera frame."""
         if self._add_ok_btn.isChecked():
             self._add_current_frame_to_ok_bank()
-        if self.run_btn.isChecked():
+        if self.run_btn.isChecked() or self._operator_active:
             self._run_test_inspection()
             return
         if self._add_ok_btn.isChecked():
@@ -2207,6 +2213,14 @@ class SIADTab(QWidget):
             f"Image loaded on Camera {self.camera_id} \u2014 "
             f"click 'Add OK Image' or 'Add NG Image' to add to bank."
         )
+
+    def set_operator_active(self, active: bool) -> None:
+        """Enable/disable continuous live inspection for Operator Mode.
+
+        When active, every new camera frame runs through the identical
+        _run_test_inspection() path used by the TEST RUN button.
+        """
+        self._operator_active = active
 
     def _on_add_ok_toggled(self, enabled: bool):
         if enabled:
@@ -2660,6 +2674,8 @@ class SIADTab(QWidget):
             # Note: This is a manual test run, so sequence check doesn't apply here
             # It will be applied during automatic received image inspection
             self.status_label.setText(report or "Vision complete.")
+            if result_img is not None:
+                self.operator_result.emit(img, result_img, "FAIL" in (report or ""))
         except Exception as exc:
             self.status_label.setText(f"Vision run error: {exc}")
         finally:
@@ -3863,8 +3879,7 @@ class _RecipePlaceholder(QWidget):
         super().__init__(parent)
         self._settings_panel = settings_panel
         self._camera_settings = camera_settings
-        self._recipe_dir = Path(__file__).resolve().parents[1] / "files" / "recipes"
-        self._recipe_dir.mkdir(parents=True, exist_ok=True)
+        self._recipe_dir = app_paths.recipes_dir()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
@@ -4346,10 +4361,8 @@ class OperatorWindow(QWidget):
     _MAX_NG     = 60    # max NG thumbnails per camera
 
     def __init__(self,
-                 cam1_panel, cam2_panel,
-                 engine1, ok1: list, ng1: list, threshold1: float,
-                 engine2, ok2: list, ng2: list, threshold2: float,
-                 viz_style: str = "heatmap",
+                 cam1_panel, cam1_tab,
+                 cam2_panel, cam2_tab,
                  parent=None):
         super().__init__(parent, Qt.Window)
         self.setWindowTitle("Operator Mode")
@@ -4357,28 +4370,23 @@ class OperatorWindow(QWidget):
         self.setStyleSheet("QWidget { background: #080808; color: #cccccc; }")
 
         self._cam_panels = [cam1_panel, cam2_panel]
-        self._engines    = [engine1,    engine2]
-        self._ok_banks   = [ok1, ok2]
-        self._ng_banks   = [ng1, ng2]
-        self._thresholds = [threshold1, threshold2]
-        self._viz_style  = viz_style
-        self._consec_ng  = [1, 1]
+        self._cam_tabs   = [cam1_tab, cam2_tab]
+        self._consec_ng  = [0, 0]
         self._fail_states = [False, False]   # tracks latest verdict per camera
-        self._workers    = [None, None]
-
-        # self-test state
-        self._test_phase        = 0    # 0=idle, 1=OK-phase, 2=NG-phase
-        self._test_ok_count     = 0    # Good inspections seen in phase 1
-        self._test_ng_count     = 0    # No-Good inspections seen in phase 2
-        _GOOD_TARGET  = 60
-        _NG_TARGET    = 5
-        self._TEST_GOOD_TARGET  = _GOOD_TARGET
-        self._TEST_NG_TARGET    = _NG_TARGET
 
         self._build_ui()
-        self._start_workers()
-        # auto-start sequence the moment operator mode opens
-        self._run_self_test()
+
+        # Operator Mode runs the exact same inspection function as TEST RUN
+        # (SIADTab._run_test_inspection) against live camera frames only —
+        # it no longer samples from the stored OK/NG image banks.
+        for tab in self._cam_tabs:
+            tab.set_operator_active(True)
+        self._cam_tabs[0].operator_result.connect(
+            lambda raw, overlay, is_fail: self._on_result(0, raw, overlay, is_fail)
+        )
+        self._cam_tabs[1].operator_result.connect(
+            lambda raw, overlay, is_fail: self._on_result(1, raw, overlay, is_fail)
+        )
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self._refresh_originals)
@@ -4547,20 +4555,6 @@ class OperatorWindow(QWidget):
         sep2.setStyleSheet("color: #2a2a2a;")
         rv.addWidget(sep2)
 
-        # status label kept as attribute for internal state updates but not shown
-        self._test_status_lbl = QLabel()
-
-        self._test_btn = QPushButton("Run Self-Test")
-        self._test_btn.setMinimumHeight(30)
-        self._test_btn.setStyleSheet(
-            "QPushButton { background: #1a1a2e; color: #8888cc;"
-            " border: 1px solid #333366; border-radius: 4px; font-size: 10px; }"
-            "QPushButton:hover { background: #22224a; }"
-            "QPushButton:disabled { color: #444466; }"
-        )
-        self._test_btn.clicked.connect(self._run_self_test)
-        rv.addWidget(self._test_btn)
-
         sep_exit = QFrame()
         sep_exit.setFrameShape(QFrame.HLine)
         sep_exit.setStyleSheet("color: #2a2a2a;")
@@ -4581,30 +4575,6 @@ class OperatorWindow(QWidget):
 
         root.addWidget(right_w, stretch=0)
 
-    # ── workers ───────────────────────────────────────────────────────
-
-    def _start_workers(self) -> None:
-        for i in range(2):
-            if (self._engines[i] is None
-                    or not getattr(self._engines[i], "trained", False)
-                    or not self._ok_banks[i]):
-                continue
-            w = _AutoInspectWorker(
-                self._engines[i],
-                list(self._ok_banks[i]),
-                list(self._ng_banks[i]),
-                self._thresholds[i],
-                viz_style=self._viz_style,
-                parent=self,
-            )
-            cam_idx = i
-            w.result_ready.connect(
-                lambda raw, ov, q, fail, lbl, idx=cam_idx:
-                    self._on_result(idx, raw, ov, q, fail, lbl)
-            )
-            w.start()
-            self._workers[i] = w
-
     # ── periodic live-frame refresh ───────────────────────────────────
 
     def _refresh_originals(self) -> None:
@@ -4615,13 +4585,10 @@ class OperatorWindow(QWidget):
 
     # ── inspection result handler ─────────────────────────────────────
 
-    def _on_result(self, cam_idx: int, raw, overlay, quality: float,
-                   is_fail: bool, label: str) -> None:
-        # Show raw sample in live panel when no real camera feed is available
-        if self._cam_panels[cam_idx].original_image is None:
-            self._orig_panels[cam_idx].set_image(raw)
+    def _on_result(self, cam_idx: int, raw, overlay, is_fail: bool) -> None:
+        self._orig_panels[cam_idx].set_image(raw)
         self._insp_panels[cam_idx].set_image(overlay)
-        self._insp_panels[cam_idx].set_verdict(quality, is_fail, label)
+        self._insp_panels[cam_idx].set_verdict(0.0, is_fail)
 
         # Update combined verdict banner and inspection column border
         self._fail_states[cam_idx] = is_fail
@@ -4647,22 +4614,6 @@ class OperatorWindow(QWidget):
         threshold = self._consec_slider.value()
         if is_fail or self._consec_ng[cam_idx] >= threshold:
             self._insp_panels[cam_idx].start_pulse()
-            if self._test_phase == 2:
-                self._on_test_threshold_hit()
-
-        # Self-test phase transitions (count-based, driven per any camera result)
-        if self._test_phase == 1 and not is_fail:
-            self._test_ok_count += 1
-            self._test_status_lbl.setText(
-                f"Phase 1/2: Good-only - {self._test_ok_count} / {self._TEST_GOOD_TARGET}"
-            )
-            if self._test_ok_count >= self._TEST_GOOD_TARGET:
-                self._on_test_phase2()
-        elif self._test_phase == 2 and is_fail:
-            self._test_ng_count += 1
-            self._test_status_lbl.setText(
-                f"Phase 2/2: No Good-only - {self._test_ng_count} / {self._TEST_NG_TARGET}"
-            )
 
         # Warning label
         alerts = [
@@ -4673,10 +4624,11 @@ class OperatorWindow(QWidget):
 
         # Add thumbnail to NG history
         if is_fail:
-            self._add_ng_thumb(cam_idx, raw, overlay, quality)
+            self._add_ng_thumb(cam_idx, raw, overlay)
 
-        # Feed quality graph
-        self._plots[cam_idx].append(quality, is_fail)
+        # Feed quality graph (binary pass/fail trend — Operator Mode reuses
+        # TEST RUN's pass/fail verdict rather than a separate numeric score)
+        self._plots[cam_idx].append(0.0 if is_fail else 1.0, is_fail)
 
         self._stats_lbl.setText(
             f"Cam1 consec NG: {self._consec_ng[0]}"
@@ -4684,7 +4636,7 @@ class OperatorWindow(QWidget):
         )
 
     def _add_ng_thumb(self, cam_idx: int, raw: np.ndarray,
-                      bgr: np.ndarray, quality: float) -> None:
+                      bgr: np.ndarray) -> None:
         ng_list = self._ng_lists[cam_idx]
         if ng_list.count() >= self._MAX_NG:
             ng_list.takeItem(0)
@@ -4692,8 +4644,8 @@ class OperatorWindow(QWidget):
         rgb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA),
                            cv2.COLOR_BGR2RGB)
         qimg = QImage(rgb.data.tobytes(), tw, th, rgb.strides[0], QImage.Format_RGB888)
-        item = QListWidgetItem(QIcon(QPixmap.fromImage(qimg)),
-                               f"NG {quality * 100:.0f}%")
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        item = QListWidgetItem(QIcon(QPixmap.fromImage(qimg)), f"NG {timestamp}")
         item.setSizeHint(QSize(tw + 8, th + 18))
         # Store the raw (no-overlay) image for the defect preview
         item.setData(Qt.UserRole, raw.copy() if raw is not None else bgr.copy())
@@ -4726,86 +4678,16 @@ class OperatorWindow(QWidget):
             else:
                 self._insp_panels[i].stop_pulse()
 
-    # ── self-test ─────────────────────────────────────────────────────
-
-    def _run_self_test(self) -> None:
-        """Phase 1: force Good-only for 60 inspections, then phase 2: No Good-only
-        until the consecutive-NG threshold is reached, then stop with red alert."""
-        # Require at least one active worker with an NG bank for phase 2
-        has_ng = any(w is not None and w._ng for w in self._workers)
-        if not has_ng:
-            self._test_status_lbl.setText(
-                "⚠  No NG images loaded - cannot run test."
-            )
-            self._test_status_lbl.setStyleSheet("color: #cc7700; font-size: 9px;")
-            return
-
-        self._test_phase    = 1
-        self._test_ok_count = 0
-        self._test_ng_count = 0
-        self._test_btn.setEnabled(False)
-
-        # Reset consecutive NG state and plots
-        self._consec_ng = [0, 0]
-        for panel in self._insp_panels:
-            panel.stop_pulse()
-        for plot in self._plots:
-            plot.clear()
-
-        for w in self._workers:
-            if w is not None:
-                w.set_force_source("ok")
-
-        self._test_status_lbl.setText(
-            f"Phase 1/2: Good-only - 0 / {self._TEST_GOOD_TARGET}"
-        )
-        self._test_status_lbl.setStyleSheet("color: #8888cc; font-size: 9px;")
-
-    def _on_test_phase2(self) -> None:
-        """Phase 2: switch all workers to NG-only for 10 inspections."""
-        if self._test_phase != 1:
-            return
-        self._test_phase    = 2
-        self._test_ng_count = 0
-        self._consec_ng     = [0, 0]
-        for w in self._workers:
-            if w is not None:
-                w.set_force_source("ng")
-        self._test_status_lbl.setText(
-            f"Phase 2/2: No Good-only - 0 / {self._TEST_NG_TARGET}"
-        )
-        self._test_status_lbl.setStyleSheet("color: #cc8833; font-size: 9px;")
-
-    def _on_test_threshold_hit(self) -> None:
-        """Threshold reached during phase 2: stop all inspection, flash red background."""
-        if self._test_phase != 2:
-            return
-        self._test_phase = 0
-        # Stop workers - last No Good image stays frozen in the panels
-        for w in self._workers:
-            if w is not None:
-                w.request_stop()
-        # Red alert background
-        self.setStyleSheet(
-            "QWidget { background: #cc0000; color: #ffffff; }"
-        )
-        threshold = self._consec_slider.value()
-        self._test_status_lbl.setText(
-            f"⛔  ALERT - {threshold}× consecutive No Good threshold reached!"
-        )
-        self._test_status_lbl.setStyleSheet(
-            "color: #ff4444; font-size: 9px; font-weight: bold;"
-        )
-        self._test_btn.setEnabled(True)
-
     # ── cleanup ───────────────────────────────────────────────────────
 
     def closeEvent(self, event) -> None:
         self._refresh_timer.stop()
-        for w in self._workers:
-            if w is not None:
-                w.request_stop()
-                w.wait(600)
+        for tab in self._cam_tabs:
+            tab.set_operator_active(False)
+            try:
+                tab.operator_result.disconnect()
+            except TypeError:
+                pass
         super().closeEvent(event)
 
 
@@ -4883,10 +4765,8 @@ class SettingsPanel(QWidget):
         st1 = self.cam1_tab.siad_tab
         st2 = self.cam2_tab.siad_tab
         self._operator_window = OperatorWindow(
-            self._camera1_panel, self._camera2_panel,
-            st1.get_engine(), list(st1._samples), list(st1._ng_samples), st1.get_threshold(),
-            st2.get_engine(), list(st2._samples), list(st2._ng_samples), st2.get_threshold(),
-            viz_style=st1._viz_combo.currentData(),
+            self._camera1_panel, st1,
+            self._camera2_panel, st2,
             parent=self,
         )
         top = self.window()

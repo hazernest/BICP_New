@@ -12,6 +12,8 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
+import app_paths
+
 SDK_ROOT = Path(r"C:\Program Files (x86)\ChinaVision")
 SDK_DLL_DIRS = [
     SDK_ROOT / "SDK" / "X64",
@@ -62,8 +64,11 @@ class ChinaVisionCamera:
         self._frame_buffer = 0
         self._mono_camera = False
 
-    # Default config path — can be overridden per-instance
-    DEFAULT_CONFIG_PATH: str = r"D:\VScode\BICP Vision\BICP\cam.config"
+    @staticmethod
+    def _default_config_path() -> str:
+        """cam.config lives next to the exe (or project root in dev mode) —
+        never a hardcoded dev-machine path."""
+        return str(app_paths.cam_config_path())
 
     def open(self, config_path: str = None) -> None:
         if self._handle:
@@ -87,7 +92,7 @@ class ChinaVisionCamera:
         # Load all camera parameters from config file if available.
         # This applies the exact same settings used in ChinaVision software
         # (exposure, gain, resolution, trigger mode, etc.).
-        cfg = config_path or self.DEFAULT_CONFIG_PATH
+        cfg = config_path or self._default_config_path()
         config_loaded = False
         if cfg:
             try:

@@ -1,0 +1,164 @@
+CAMERA IP ADDRESS AND CONNECTION FLOW
+======================================
+(BICP Vision — ChinaVision MV-34GC-GE GigE camera)
+
+This document explains how the application discovers cameras on the
+network, how IP addresses are represented, and how a connection to the
+physical camera is opened, used, and closed.
+
+------------------------------------------------------------------
+1. DISCOVERY — enumerate_gige_cameras()
+   File: vision/china_vision_sdk.py
+------------------------------------------------------------------
+- Calls the ChinaVision SDK function `mvsdk.CameraEnumerateDevice()` to
+  get a list of low-level device-info handles (`dev_info`) for every
+  GigE Vision camera visible on the network.
+- For each device, `mvsdk.CameraGigeGetIp(dev_info)` is called to read
+  six network values directly from the camera/NIC:
+      camera_ip     - IP address of the camera itself
+      subnet_mask   - camera's subnet mask
+      gateway       - camera's gateway
+      host_ip       - IP address of the PC's network adapter (NIC)
+                      that can see this camera
+      host_mask     - host NIC subnet mask
+      host_gateway  - host NIC gateway
+- These values (plus friendly name, product name, serial number, and
+  port type) are packaged into a `CameraDevice` dataclass:
+
+      CameraDevice(index, name, product_name, serial_number,
+                   port_type, camera_ip, subnet_mask, gateway,
+                   host_ip, host_mask, host_gateway, _dev_info)
+
+- `CameraDevice.display_name` produces a human-readable label used in
+  the UI, e.g. "MV-34GC-GE [192.168.1.10]" (falls back to "No IP" if
+  the camera has no address yet, e.g. not yet configured for the
+  local subnet).
+- `available_host_ipv4_addresses()` is a helper that lists all local
+  IPv4 addresses bound to the PC (via `socket.getaddrinfo`), used for
+  diagnostics/troubleshooting network adapter selection.
+
+------------------------------------------------------------------
+2. UI — SELECTING A CAMERA BY IP
+   File: ui/main_window.py (CameraHardwarePanel)
+------------------------------------------------------------------
+- `MainWindow.refresh_camera_devices()` calls `enumerate_gige_cameras()`
+  and stores the resulting list in `self._devices`. It is invoked once
+  at startup and whenever the user clicks "Refresh Cameras".
+- Each `CameraHardwarePanel` (one per camera slot, e.g. Camera 1 /
+  Camera 2) has a `device_combo` (QComboBox) populated by
+  `set_devices(devices)`:
+      self.device_combo.addItem(device.display_name, device.camera_ip)
+  The combo box's *item text* is the friendly name + IP, and its
+  *item data* is the raw `camera_ip` string — this is the actual value
+  used to identify/select a camera.
+- `selected_camera_ip()` returns the currently selected IP string from
+  the combo box (`currentData()`).
+- `_update_host_label(devices)` looks up the device matching the
+  selected IP and displays its `host_ip` (the PC NIC address) in a
+  "Host NIC: x.x.x.x" label, so the user can confirm which network
+  interface will be used.
+- `CameraSettingsTab.ip_label` similarly shows "Camera IP: <address>"
+  once a camera is connected, via `_sync_tab_settings_from_camera()` /
+  `_update_cam_settings_tabs()` in main_window.py.
+
+------------------------------------------------------------------
+3. RESOLVING THE SELECTED DEVICE
+   File: ui/main_window.py
+------------------------------------------------------------------
+- `MainWindow._selected_device(camera_id)`:
+      selected_ip = self._hardware_panels[camera_id].selected_camera_ip()
+      return next(d for d in self._devices if d.camera_ip == selected_ip)
+  This matches the IP string chosen in the combo box back to the full
+  `CameraDevice` record (which still carries the internal `_dev_info`
+  handle required by the SDK to actually open the camera).
+
+------------------------------------------------------------------
+4. OPENING THE CONNECTION
+   File: vision/china_vision_sdk.py (ChinaVisionCamera.open)
+   Triggered from: ui/main_window.py (_activate_hardware_camera)
+------------------------------------------------------------------
+- When the user checks "Hardware" for a camera slot (or changes the
+  selected device while hardware mode is active), `_activate_hardware_camera()`
+  runs:
+      device = self._selected_device(camera_id)
+      self._active_hardware = ChinaVisionCamera(device)
+      self._active_hardware.open()
+- `ChinaVisionCamera.open()` does NOT connect by IP address string
+  directly — it uses the low-level `_dev_info` handle obtained during
+  enumeration:
+      self._handle = self._mvsdk.CameraInit(self.device._dev_info, -1, -1)
+  This is standard GigE Vision SDK behavior: enumeration discovers
+  devices and their IPs, but the actual init call binds to the
+  device-info handle (which internally still targets that camera's
+  MAC/IP on the GigE link).
+- After `CameraInit`, the method:
+    - Reads camera capability (`CameraGetCapability`) and detects
+      mono vs. color sensor.
+    - Sets the ISP output pixel format.
+    - Loads full camera parameters (exposure, gain, resolution,
+      trigger mode, etc.) from `cam.config` via
+      `CameraReadParameterFromFile` (falls back to safe defaults —
+      free-run mode, auto-exposure off, 200us exposure — if the file
+      can't be read). Note: `cam.config` only contains imaging/trigger
+      settings, not IP/network configuration.
+    - Allocates an aligned frame buffer sized to the max resolution.
+    - Calls `CameraPlay()` to start streaming.
+- If `CameraInit` fails (e.g. camera unreachable at that IP, already
+  in use, or disconnected), a `ChinaVisionError` is raised with the
+  device's `display_name` (including its IP) in the message, and the
+  UI surfaces this via `panel.set_status(str(exc))`.
+
+------------------------------------------------------------------
+5. USING THE CONNECTION — STREAMING FRAMES
+   File: vision/china_vision_sdk.py (ChinaVisionCamera.read_frame)
+   Consumer: ui/main_window.py (_FrameGrabWorker, a QThread)
+------------------------------------------------------------------
+- Once open, frames are pulled (not pushed) from the camera:
+      raw_data, frame_head = CameraGetImageBuffer(handle, 200)  # 200ms timeout
+      CameraImageProcess(handle, raw_data, frame_buffer, frame_head)
+      CameraReleaseImageBuffer(handle, raw_data)
+- A background `_FrameGrabWorker` thread continuously calls
+  `read_frame()` in a loop so the UI stays responsive while waiting
+  for hardware-triggered frames (the camera is normally run in
+  external hardware-trigger mode, so calls block until a trigger
+  fires or time out after 200 ms and return `None`).
+- Successful frames are emitted via the `frame_ready` Qt signal and
+  displayed/captured/recorded by `MainWindow._on_frame_ready`.
+- Runtime settings (exposure, gain, trigger delay/interval) are pushed
+  to the already-open connection via `set_setting(...)`,
+  `set_trigger_delay(...)`, `set_trigger_interval(...)`, which wrap
+  `CameraSet<Name>(handle, ...)` calls — these operate on the open
+  `_handle`, independent of the IP address (the IP was only needed to
+  find and open the correct device).
+
+------------------------------------------------------------------
+6. CLOSING THE CONNECTION
+   File: vision/china_vision_sdk.py (ChinaVisionCamera.close)
+   Triggered from: ui/main_window.py (_stop_active_camera)
+------------------------------------------------------------------
+- Unchecking "Hardware", switching the active camera slot, selecting a
+  different device IP while active, or closing the app calls
+  `close()`:
+      CameraUnInit(handle)   # releases the camera connection
+      CameraAlignFree(frame_buffer)  # frees the frame buffer
+- After close, `_handle` is reset to 0 so `open()` can be called again
+  (e.g. reconnecting to the same or a different IP).
+
+------------------------------------------------------------------
+7. SUMMARY OF WHERE "IP" IS ACTUALLY USED
+------------------------------------------------------------------
+- `camera_ip`   : display + identification key used purely in the UI
+                  (combo box data) to let the user pick which physical
+                  camera to connect to when multiple are on the network.
+- `host_ip`     : informational only — shows which PC network adapter
+                  is talking to the selected camera (troubleshooting
+                  multi-NIC setups).
+- Actual connection: does NOT open a raw socket to `camera_ip` from
+                  Python. It calls `CameraInit(dev_info, -1, -1)` with
+                  the SDK's internal device-info object obtained from
+                  `CameraEnumerateDevice()`/`CameraGigeGetIp()`; the
+                  ChinaVision/MindVision GigE SDK driver handles the
+                  underlying GVCP/GVSP network communication with that
+                  IP internally.
+- `cam.config`  : imaging/trigger parameters only (exposure, gain,
+                  resolution, trigger mode) — no IP/network settings.
