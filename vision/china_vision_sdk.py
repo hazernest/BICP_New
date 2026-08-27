@@ -7,6 +7,7 @@ import socket
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from vision.app_paths import get_base_dir
 from typing import List, Optional
 
 import cv2
@@ -62,8 +63,11 @@ class ChinaVisionCamera:
         self._frame_buffer = 0
         self._mono_camera = False
 
-    # Default config path — can be overridden per-instance
-    DEFAULT_CONFIG_PATH: str = r"D:\VScode\BICP Vision\BICP\cam.config"
+    # Default config path — can be overridden per-instance.
+    # Resolved relative to the repo root so it works on any machine
+    # (previously hardcoded to a dev-only path, which silently failed to
+    # load and caused the camera to fall back to continuous free-run mode).
+    DEFAULT_CONFIG_PATH: str = str(get_base_dir() / "cam.config")
 
     def open(self, config_path: str = None) -> None:
         if self._handle:

@@ -9,6 +9,7 @@ import json
 import shutil
 from datetime import datetime
 from pathlib import Path
+from vision.app_paths import get_base_dir
 import cv2
 import numpy as np
 
@@ -1811,7 +1812,7 @@ class SIADTab(QWidget):
         self._worker      = None       # _ContinuousTrainWorker | None
         self._auto_worker = None       # _AutoInspectWorker | None
         self._test_run_busy = False
-        self._model_dir = Path(__file__).resolve().parents[1] / "models" / "efficientad"
+        self._model_dir = get_base_dir() / "models" / "efficientad"
         self._model_dir.mkdir(parents=True, exist_ok=True)
 
         # Create engine when torch is available; keep failure details for UI.
@@ -2734,7 +2735,7 @@ class MIADTab(QWidget):
         self._ng_samples: list = []   # NG BGR crops
         self._auto_worker = None
         self._build_worker = None
-        self._bank_dir    = Path(__file__).resolve().parents[1] / "models" / "anomalydino"
+        self._bank_dir    = get_base_dir() / "models" / "anomalydino"
         self._bank_dir.mkdir(parents=True, exist_ok=True)
 
         # Engine - created on first build (or load)
@@ -3863,7 +3864,7 @@ class _RecipePlaceholder(QWidget):
         super().__init__(parent)
         self._settings_panel = settings_panel
         self._camera_settings = camera_settings
-        self._recipe_dir = Path(__file__).resolve().parents[1] / "files" / "recipes"
+        self._recipe_dir = get_base_dir() / "files" / "recipes"
         self._recipe_dir.mkdir(parents=True, exist_ok=True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)

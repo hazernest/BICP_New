@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from vision.app_paths import get_base_dir
 import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
 # ── optional dependency import ─────────────────────────────────────────
-_DINO_ROOT = Path(__file__).resolve().parents[1] / "AnomalyDINO"
+_DINO_ROOT = get_base_dir() / "AnomalyDINO"
 _DINO_OK   = False
 _DINO_ERR: str | None = None
 

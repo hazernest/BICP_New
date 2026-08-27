@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import cv2
 from datetime import datetime
 from pathlib import Path
+from vision.app_paths import get_base_dir
 
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
@@ -77,7 +78,7 @@ class SimplifiedExposureGainPanel(QGroupBox):
         self.cam1_exposure_slider.setRange(1, 300)
         self.cam1_exposure_slider.setValue(5)
         self.cam1_exposure_spin = QSpinBox()
-        self.cam1_exposure_spin.setRange(1, 300)
+        self.cam1_exposure_spin.setRange(1, 600000)
         self.cam1_exposure_spin.setValue(5)
         self.cam1_exposure_spin.setSuffix(" us")
         self.cam1_exposure_spin.setMaximumWidth(80)
@@ -114,7 +115,7 @@ class SimplifiedExposureGainPanel(QGroupBox):
         self.cam2_exposure_slider.setRange(1, 300)
         self.cam2_exposure_slider.setValue(5)
         self.cam2_exposure_spin = QSpinBox()
-        self.cam2_exposure_spin.setRange(1, 300)
+        self.cam2_exposure_spin.setRange(1, 600000)
         self.cam2_exposure_spin.setValue(5)
         self.cam2_exposure_spin.setSuffix(" us")
         self.cam2_exposure_spin.setMaximumWidth(80)
@@ -141,12 +142,12 @@ class SimplifiedExposureGainPanel(QGroupBox):
         
         # Connect signals
         self.cam1_exposure_slider.valueChanged.connect(self.cam1_exposure_spin.setValue)
-        self.cam1_exposure_spin.valueChanged.connect(self.cam1_exposure_slider.setValue)
+        self.cam1_exposure_spin.valueChanged.connect(self._sync_cam1_exposure_slider)
         self.cam1_gain_slider.valueChanged.connect(self.cam1_gain_spin.setValue)
         self.cam1_gain_spin.valueChanged.connect(self.cam1_gain_slider.setValue)
         
         self.cam2_exposure_slider.valueChanged.connect(self.cam2_exposure_spin.setValue)
-        self.cam2_exposure_spin.valueChanged.connect(self.cam2_exposure_slider.setValue)
+        self.cam2_exposure_spin.valueChanged.connect(self._sync_cam2_exposure_slider)
         self.cam2_gain_slider.valueChanged.connect(self.cam2_gain_spin.setValue)
         self.cam2_gain_spin.valueChanged.connect(self.cam2_gain_slider.setValue)
         
@@ -155,6 +156,20 @@ class SimplifiedExposureGainPanel(QGroupBox):
         self.cam1_gain_spin.valueChanged.connect(self._on_cam1_changed)
         self.cam2_exposure_spin.valueChanged.connect(self._on_cam2_changed)
         self.cam2_gain_spin.valueChanged.connect(self._on_cam2_changed)
+    
+    def _sync_cam1_exposure_slider(self, value: int):
+        """Mirror the exposure spin box onto the slider, clamped to the slider's
+        max of 300, without feeding the clamped value back into the spin box."""
+        self.cam1_exposure_slider.blockSignals(True)
+        self.cam1_exposure_slider.setValue(min(value, self.cam1_exposure_slider.maximum()))
+        self.cam1_exposure_slider.blockSignals(False)
+    
+    def _sync_cam2_exposure_slider(self, value: int):
+        """Mirror the exposure spin box onto the slider, clamped to the slider's
+        max of 300, without feeding the clamped value back into the spin box."""
+        self.cam2_exposure_slider.blockSignals(True)
+        self.cam2_exposure_slider.setValue(min(value, self.cam2_exposure_slider.maximum()))
+        self.cam2_exposure_slider.blockSignals(False)
     
     def _on_cam1_changed(self):
         self.settings_changed.emit(1, float(self.cam1_exposure_spin.value()), int(self.cam1_gain_spin.value()))
@@ -169,11 +184,11 @@ class SimplifiedExposureGainPanel(QGroupBox):
             self.cam1_gain_spin.blockSignals(True)
             self.cam1_gain_slider.blockSignals(True)
             
-            exp_val = max(1, min(300, int(round(exposure_us))))
+            exp_val = max(1, min(600000, int(round(exposure_us))))
             gain_val = max(1, min(256, int(gain)))
             
             self.cam1_exposure_spin.setValue(exp_val)
-            self.cam1_exposure_slider.setValue(exp_val)
+            self.cam1_exposure_slider.setValue(min(exp_val, self.cam1_exposure_slider.maximum()))
             self.cam1_gain_spin.setValue(gain_val)
             self.cam1_gain_slider.setValue(gain_val)
             
@@ -187,11 +202,11 @@ class SimplifiedExposureGainPanel(QGroupBox):
             self.cam2_gain_spin.blockSignals(True)
             self.cam2_gain_slider.blockSignals(True)
             
-            exp_val = max(1, min(300, int(round(exposure_us))))
+            exp_val = max(1, min(600000, int(round(exposure_us))))
             gain_val = max(1, min(256, int(gain)))
             
             self.cam2_exposure_spin.setValue(exp_val)
-            self.cam2_exposure_slider.setValue(exp_val)
+            self.cam2_exposure_slider.setValue(min(exp_val, self.cam2_exposure_slider.maximum()))
             self.cam2_gain_spin.setValue(gain_val)
             self.cam2_gain_slider.setValue(gain_val)
             
@@ -485,14 +500,13 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(4)
         self._devices = []
-        self._active_camera_id = None
-        self._active_hardware = None
-        self._continuous_camera_id = None
-        self._grab_worker: _FrameGrabWorker = None
+        # Per-camera hardware state — both cameras can be active simultaneously.
+        self._active_hardware = {1: None, 2: None}
+        self._grab_workers = {1: None, 2: None}
         self._capture_enabled = {1: False, 2: False}
         self._recording_writers = {1: None, 2: None}
         self._recording_paths = {1: None, 2: None}
-        project_root = Path(__file__).resolve().parents[1]
+        project_root = get_base_dir()
         self._capture_dir = project_root / "captures"
         self._recording_dir = project_root / "recordings"
         self._capture_dir.mkdir(parents=True, exist_ok=True)
@@ -639,6 +653,26 @@ class MainWindow(QMainWindow):
 
         root.addWidget(splitter)
 
+        for panel in self._hardware_panels.values():
+            panel.hardware_toggled.connect(self._on_hardware_toggled)
+            panel.selection_changed.connect(self._on_device_selection_changed)
+            panel.refresh_requested.connect(self.refresh_camera_devices)
+            panel.capture_requested.connect(self._on_capture_requested)
+            panel.record_toggled.connect(self._on_record_toggled)
+            # Connect trigger parameter changes
+            panel.trigger_delay_spin.valueChanged.connect(
+                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
+            )
+            panel.trigger_interval_spin.valueChanged.connect(
+                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
+            )
+
+        for tab in self._cam_settings_tabs.values():
+            tab.settings_changed.connect(self._on_basic_settings_changed)
+
+        self.refresh_camera_devices()
+        self._update_cam_settings_tabs()
+
     def _get_recipe_camera_settings(self, values=None, apply=False):
         if apply:
             for camera_id, state in values.items():
@@ -668,36 +702,30 @@ class MainWindow(QMainWindow):
             for camera_id, panel in self._hardware_panels.items()
         }
 
-        for panel in self._hardware_panels.values():
-            panel.hardware_toggled.connect(self._on_hardware_toggled)
-            panel.selection_changed.connect(self._on_device_selection_changed)
-            panel.refresh_requested.connect(self.refresh_camera_devices)
-            panel.capture_requested.connect(self._on_capture_requested)
-            panel.record_toggled.connect(self._on_record_toggled)
-            # Connect trigger parameter changes
-            panel.trigger_delay_spin.valueChanged.connect(
-                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
-            )
-            panel.trigger_interval_spin.valueChanged.connect(
-                lambda value, cid=panel.camera_id: self._apply_trigger_parameters(cid)
-            )
-
-        for tab in self._cam_settings_tabs.values():
-            tab.settings_changed.connect(self._on_basic_settings_changed)
-
-        self.refresh_camera_devices()
-        self._update_cam_settings_tabs()
-
     def closeEvent(self, event):
         self.settings.shutdown()
         self._stop_recording(1)
         self._stop_recording(2)
-        self._stop_active_camera()
+        self._stop_all_cameras()
         super().closeEvent(event)
 
     def refresh_camera_devices(self):
+        import datetime
+        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "camera_debug.log")
+        def _log(msg):
+            line = f"{datetime.datetime.now().isoformat()} {msg}"
+            print(line)
+            try:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+
+        _log("refresh_camera_devices() called")
         try:
             self._devices = enumerate_gige_cameras()
+            _log(f"enumerate_gige_cameras() returned {len(self._devices)} device(s): "
+                 f"{[d.camera_ip for d in self._devices]}")
             if not self._devices:
                 status = "No MV-34GC-GE GigE camera detected. Drag-and-drop remains available."
                 for panel in self._hardware_panels.values():
@@ -705,43 +733,44 @@ class MainWindow(QMainWindow):
             for panel in self._hardware_panels.values():
                 panel.set_devices(self._devices)
         except ChinaVisionUnavailableError as exc:
+            _log(f"ChinaVisionUnavailableError: {exc}")
             self._devices = []
             for panel in self._hardware_panels.values():
                 panel.set_devices([])
                 panel.set_status(str(exc))
+        except Exception as exc:
+            import traceback
+            _log("Exception during enumeration:\n" + traceback.format_exc())
+            self._devices = []
+            for panel in self._hardware_panels.values():
+                panel.set_devices([])
+                panel.set_status(f"Camera enumeration failed: {exc}")
         self._update_cam_settings_tabs()
 
     def _on_hardware_toggled(self, camera_id: int, enabled: bool):
         if enabled:
-            # External trigger workflow: camera will be activated and waiting for triggers.
-            other_id = 2 if camera_id == 1 else 1
-            other_panel = self._hardware_panels[other_id]
-            if other_panel.is_hardware_enabled():
-                self._stop_recording(other_id)
-                other_panel.set_hardware_checked(False)
-                self._camera_panels[other_id].set_hardware_enabled(False)
-                other_panel.set_status("Drag-and-drop mode enabled.")
+            # Both cameras can be active simultaneously - no longer mutually exclusive.
             self._activate_hardware_camera(camera_id)
         else:
             self._stop_recording(camera_id)
             self._camera_panels[camera_id].set_hardware_enabled(False)
             self._hardware_panels[camera_id].set_status("Drag-and-drop mode enabled.")
-            if self._active_camera_id == camera_id:
-                self._stop_active_camera()
+            self._stop_camera(camera_id)
         self._update_cam_settings_tabs()
 
     def _on_device_selection_changed(self, camera_id: int):
         self._hardware_panels[camera_id]._update_host_label(self._devices)
-        if self._active_camera_id == camera_id:
+        if self._active_hardware.get(camera_id) is not None:
             self._activate_hardware_camera(camera_id)
         self._update_cam_settings_tabs()
 
     def _on_basic_settings_changed(self, camera_id: int, exposure_us: float, gain: int):
-        if self._active_camera_id != camera_id or self._active_hardware is None:
+        camera = self._active_hardware.get(camera_id)
+        if camera is None:
             return
         try:
-            self._active_hardware.set_setting("ExposureTime", exposure_us)
-            self._active_hardware.set_setting("AnalogGain", gain)
+            camera.set_setting("ExposureTime", exposure_us)
+            camera.set_setting("AnalogGain", gain)
         except ChinaVisionError as exc:
             self._hardware_panels[camera_id].set_status(str(exc))
 
@@ -753,7 +782,7 @@ class MainWindow(QMainWindow):
             self._cam_settings_tabs[camera_id].set_values(exposure_us, gain)
 
     def _activate_hardware_camera(self, camera_id: int):
-        self._stop_active_camera()
+        self._stop_camera(camera_id)
         device = self._selected_device(camera_id)
         if device is None:
             self._hardware_panels[camera_id].set_status("Select a detected MV-34GC-GE camera IP first.")
@@ -762,18 +791,17 @@ class MainWindow(QMainWindow):
             self._update_cam_settings_tabs()
             return
         try:
-            self._active_hardware = ChinaVisionCamera(device)
-            self._active_hardware.open()
+            camera = ChinaVisionCamera(device)
+            camera.open()
         except ChinaVisionError as exc:
-            self._active_hardware = None
-            self._active_camera_id = None
+            self._active_hardware[camera_id] = None
             self._hardware_panels[camera_id].set_status(str(exc))
             self._camera_panels[camera_id].set_hardware_enabled(True)
             self._camera_panels[camera_id].set_source_status("Hardware open failed")
             self._update_cam_settings_tabs()
             return
 
-        self._active_camera_id = camera_id
+        self._active_hardware[camera_id] = camera
         self._camera_panels[camera_id].set_hardware_enabled(True)
         
         # Apply trigger parameters from the left panel controls
@@ -781,8 +809,8 @@ class MainWindow(QMainWindow):
         try:
             delay = panel.trigger_delay_spin.value()
             interval = panel.trigger_interval_spin.value()
-            self._active_hardware.set_trigger_delay(delay)
-            self._active_hardware.set_trigger_interval(interval)
+            camera.set_trigger_delay(delay)
+            camera.set_trigger_interval(interval)
         except ChinaVisionError as exc:
             panel.set_status(f"Trigger parameter update failed: {exc}")
         
@@ -791,22 +819,20 @@ class MainWindow(QMainWindow):
         )
 
         # Start background grab worker - read_frame() blocks until hardware trigger fires.
-        self._continuous_camera_id = camera_id
-        self._grab_worker = _FrameGrabWorker(self._active_hardware, parent=self)
-        self._grab_worker.frame_ready.connect(self._on_frame_ready)
-        self._grab_worker.error.connect(
-            lambda msg: self._hardware_panels[camera_id].set_status(msg)
+        worker = _FrameGrabWorker(camera, parent=self)
+        worker.frame_ready.connect(lambda frame, cid=camera_id: self._on_frame_ready(cid, frame))
+        worker.error.connect(
+            lambda msg, cid=camera_id: self._hardware_panels[cid].set_status(msg)
         )
-        self._grab_worker.start()
+        self._grab_workers[camera_id] = worker
+        worker.start()
         self._camera_panels[camera_id].set_source_status("Waiting for hardware trigger")
         self._sync_tab_settings_from_camera(camera_id)
         self._update_cam_settings_tabs()
 
     def _on_capture_requested(self, camera_id: int, enabled: bool):
         panel = self._hardware_panels[camera_id]
-        if enabled and (
-            self._active_camera_id != camera_id or self._active_hardware is None
-        ):
+        if enabled and self._active_hardware.get(camera_id) is None:
             self._capture_enabled[camera_id] = False
             panel.set_capturing(False)
             panel.set_status("Capture unavailable. Enable hardware for this camera first.")
@@ -825,14 +851,15 @@ class MainWindow(QMainWindow):
 
     def _apply_trigger_parameters(self, camera_id: int) -> None:
         """Apply trigger delay and interval settings from the left panel to the active camera."""
-        if self._active_camera_id != camera_id or self._active_hardware is None:
+        camera = self._active_hardware.get(camera_id)
+        if camera is None:
             return
         panel = self._hardware_panels[camera_id]
         try:
             delay = panel.trigger_delay_spin.value()
             interval = panel.trigger_interval_spin.value()
-            self._active_hardware.set_trigger_delay(delay)
-            self._active_hardware.set_trigger_interval(interval)
+            camera.set_trigger_delay(delay)
+            camera.set_trigger_interval(interval)
             print(f"[DEBUG] Camera {camera_id}: Updated trigger delay={delay}us, interval={interval}us")
         except ChinaVisionError as exc:
             print(f"[DEBUG] Camera {camera_id}: Failed to update trigger parameters - {exc}")
@@ -850,7 +877,8 @@ class MainWindow(QMainWindow):
 
     def _start_recording(self, camera_id: int):
         panel = self._hardware_panels[camera_id]
-        if self._active_camera_id != camera_id or self._active_hardware is None:
+        camera = self._active_hardware.get(camera_id)
+        if camera is None:
             panel.set_recording(False)
             panel.set_status("Record unavailable. Enable hardware for this camera first.")
             return
@@ -862,7 +890,7 @@ class MainWindow(QMainWindow):
         frame = self._camera_panels[camera_id].original_image
         if frame is None:
             try:
-                frame = self._active_hardware.read_frame()
+                frame = camera.read_frame()
             except ChinaVisionError as exc:
                 panel.set_recording(False)
                 panel.set_status(str(exc))
@@ -912,10 +940,9 @@ class MainWindow(QMainWindow):
         selected_ip = self._hardware_panels[camera_id].selected_camera_ip()
         return next((device for device in self._devices if device.camera_ip == selected_ip), None)
 
-    def _on_frame_ready(self, frame):
-        """Called on the main thread when the grab worker receives a triggered frame."""
-        camera_id = self._active_camera_id
-        if camera_id is None:
+    def _on_frame_ready(self, camera_id, frame):
+        """Called on the main thread when a grab worker receives a triggered frame."""
+        if self._active_hardware.get(camera_id) is None:
             return
         self._received_panels[camera_id].set_frame(frame)
         if self._capture_enabled[camera_id]:
@@ -936,26 +963,29 @@ class MainWindow(QMainWindow):
                 "Rejected - object does not match learned template"
             )
 
-    def _stop_active_camera(self):
-        if self._grab_worker is not None:
-            self._grab_worker.request_stop()
-            self._grab_worker.wait(600)
-            self._grab_worker = None
-        self._continuous_camera_id = None
-        if self._active_camera_id is not None:
-            camera_id = self._active_camera_id
-            self._capture_enabled[camera_id] = False
-            self._hardware_panels[camera_id].set_capturing(False)
-            self._stop_recording(self._active_camera_id)
-        if self._active_hardware is not None:
-            self._active_hardware.close()
-            self._active_hardware = None
-        self._active_camera_id = None
+    def _stop_camera(self, camera_id: int):
+        """Stop and release the hardware camera for a single camera slot."""
+        worker = self._grab_workers.get(camera_id)
+        if worker is not None:
+            worker.request_stop()
+            worker.wait(600)
+            self._grab_workers[camera_id] = None
+        self._capture_enabled[camera_id] = False
+        self._hardware_panels[camera_id].set_capturing(False)
+        self._stop_recording(camera_id)
+        camera = self._active_hardware.get(camera_id)
+        if camera is not None:
+            camera.close()
+            self._active_hardware[camera_id] = None
         self._update_cam_settings_tabs()
+
+    def _stop_all_cameras(self):
+        for camera_id in list(self._active_hardware.keys()):
+            self._stop_camera(camera_id)
 
     def _update_cam_settings_tabs(self):
         for camera_id, tab in self._cam_settings_tabs.items():
-            connected = self._active_camera_id == camera_id and self._active_hardware is not None
+            connected = self._active_hardware.get(camera_id) is not None
             self.cam_settings_tabs.setTabEnabled(camera_id - 1, connected)
             if connected:
                 device = self._selected_device(camera_id)
@@ -963,7 +993,7 @@ class MainWindow(QMainWindow):
                     connected=True,
                     device_name=device.display_name if device is not None else f"Camera {camera_id}",
                     camera_ip=device.camera_ip if device is not None else "",
-                    continuous=self._continuous_camera_id == camera_id,
+                    continuous=True,
                 )
             else:
                 tab.set_state(connected=False)
@@ -976,16 +1006,17 @@ class MainWindow(QMainWindow):
                     break
 
     def _sync_tab_settings_from_camera(self, camera_id: int):
-        if self._active_camera_id != camera_id or self._active_hardware is None:
+        camera = self._active_hardware.get(camera_id)
+        if camera is None:
             return
         exposure_us = 500.0
         gain = 64
         try:
-            exposure_us = float(self._active_hardware.get_setting("ExposureTime"))
+            exposure_us = float(camera.get_setting("ExposureTime"))
         except Exception:
             pass
         try:
-            gain = int(self._active_hardware.get_setting("AnalogGain"))
+            gain = int(camera.get_setting("AnalogGain"))
         except Exception:
             pass
         self._cam_settings_tabs[camera_id].set_values(exposure_us, gain)

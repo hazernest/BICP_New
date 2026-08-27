@@ -76,6 +76,7 @@ class CameraPanel(QWidget):
         # FPS state
         self._last_frame_time = None
         self._fps = 0.0
+        self._frame_count = 0
         self._last_pip_frame_time = None
         self._pip_fps = 0.0
         self._show_fps = True   # set False during auto-inspect to hide counter
@@ -148,6 +149,7 @@ class CameraPanel(QWidget):
             if dt > 0:
                 self._fps = 0.9 * self._fps + 0.1 * (1.0 / dt) if self._fps > 0 else 1.0 / dt
         self._last_frame_time = now
+        self._frame_count += 1
         frame_bgr = cv2.resize(frame_bgr, (PROC_W, PROC_H), interpolation=cv2.INTER_AREA)
         self.original_image = frame_bgr
         if self._trigger_preview_mode:
@@ -288,12 +290,12 @@ class CameraPanel(QWidget):
 
         if self._display_pixmap:
             painter.drawPixmap(0, 0, self._display_pixmap)
-            # Draw FPS overlay (main preview) — hidden during auto-inspect
+            # Draw received-frame counter overlay (main preview) — hidden during auto-inspect
             if self._show_fps:
-                fps_text = f"FPS: {self._fps:.1f}" if self._fps > 0 else "FPS: --"
+                count_text = f"Frames: {self._frame_count}"
                 painter.setPen(QColor("#aaaaaa"))
                 painter.setFont(QFont("Helvetica Neue", 10, QFont.Bold))
-                painter.drawText(10, 24, fps_text)
+                painter.drawText(10, 24, count_text)
         else:
             # Placeholder
             painter.fillRect(self.rect(), QColor("#121212"))
